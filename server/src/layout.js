@@ -96,13 +96,16 @@ function buildLinks(nodes, vectors, edges, opts) {
 // Data fingerprint for the layout cache: node id set, per-node vector hashes
 // when present, and the union graph. Vector text edits change the links, which
 // changes the hash, which evaluates a fresh layout.
-function layoutHashStore(nodeVectors, links) {
+function layoutHashStore(nodeVectors, links, types) {
   const ids = Object.keys(nodeVectors).sort();
   const payload = JSON.stringify({
     ids,
     vh: ids.map((id) => (nodeVectors[id] && nodeVectors[id].hash) || null),
     links,
     iters: ITERS,
+    // types change galaxy clustering, so they belong in the fingerprint;
+    // omitted (undefined) when the caller has none -> byte-stable old hash
+    types,
   });
   return crypto.createHash('sha1').update(payload).digest('hex').slice(0, 16);
 }
@@ -118,6 +121,38 @@ function prng(seedBuf) {
   };
 }
 
+// --- galaxy clustering -------------------------------------------------------
+// Projects are galaxy cores: every node attached to a project by a real edge
+// belongs to that galaxy (first real edge wins; links arrive sorted, so this
+// is deterministic). During relaxation a member drifts gently toward its core
+// and cores repel each other harder, so each project keeps its own star
+// cluster while cross-galaxy sim links (cosine) still pull whole galaxies
+// together — galaxy distance then literally shows project relatedness.
+const GALAXY_PULL = 0.02; // member -> core drift per iteration
+const CORE_REPEL = 4;     // extra repulsion multiplier between two cores
+
+function galaxiesOf(types) {
+  const centers = new Set();
+  if (types) for (const id of Object.keys(types)) if (types[id] === 'project') centers.add(id);
+  return centers;
+}
+
+function membershipOf(ids, links, centers) {
+  const map = new Map(); // memberId -> centerId
+  if (!centers.size) return map;
+  for (const l of links) {
+    if (!l.real) continue;
+    const sIsCore = centers.has(l.source), tIsCore = centers.has(l.target);
+    if (sIsCore && tIsCore) continue;
+    if (sIsCore) { if (!map.has(l.target)) map.set(l.target, l.source); }
+    else if (tIsCore) { if (!map.has(l.source)) map.set(l.source, l.target); }
+  }
+  // cores never orbit another core; ids outside the layout are pruned below
+  map.delete(undefined);
+  for (const id of ids) if (centers.has(id)) map.delete(id);
+  return map;
+}
+
 // --- force relaxation -------------------------------------------------------
 const REP = 25000;   // pairwise repulsion magnitude (f = REP / d^2)
 const GRAV = 0.02;   // pull toward origin (keeps far floaters from drifting)
@@ -130,13 +165,16 @@ function restLength(l) {
   return l.real ? 60 : 130 - 70 * Math.max(0, (w - MIN_COS) / (1 - MIN_COS));
 }
 
-// ids: sorted array; links: from buildLinks. Returns { hash, positions }
-// where positions maps id -> [x, y, z] (1-decimal rounded).
-function computeLayout(ids, links, nodeVectors) {
+// ids: sorted array; links: from buildLinks; types: optional { id -> type }.
+// Returns { hash, positions } where positions maps id -> [x, y, z] (1-decimal rounded).
+function computeLayout(ids, links, nodeVectors, types) {
   const n = ids.length;
-  const hash = layoutHashStore(nodeVectors || {}, links);
+  const hash = layoutHashStore(nodeVectors || {}, links, types && Object.keys(types).length ? types : undefined);
   const positions = {};
   if (!n) return { hash, positions };
+
+  const centers = galaxiesOf(types);
+  const memberOf = membershipOf(ids, links, centers);
 
   const pr = prng(crypto.createHash('sha1')
     .update(JSON.stringify([ids, links, ITERS])).digest());
@@ -152,6 +190,16 @@ function computeLayout(ids, links, nodeVectors) {
   const byId = new Map(ids.map((id, i) => [id, i]));
   const arr = ids.map((id) => pos.get(id));
   const disp = new Float64Array(n * 3);
+  const centerFlag = new Uint8Array(n);          // 1 = project core
+  const memberCore = new Int32Array(n).fill(-1); // member core index, -1 = none
+  for (const id of centers) {
+    const i = byId.get(id);
+    if (i !== undefined) { centerFlag[i] = 1; memberOf.delete(id); }
+  }
+  for (const [id, core] of memberOf) {
+    const i = byId.get(id), c = byId.get(core);
+    if (i !== undefined && c !== undefined) memberCore[i] = c;
+  }
   const linksIdx = [];
   for (const l of links) {
     const a = byId.get(l.source), b = byId.get(l.target);
@@ -161,7 +209,7 @@ function computeLayout(ids, links, nodeVectors) {
   for (let it = 0; it < ITERS; it++) {
     disp.fill(0);
     const maxStep = 60 * (1 - it / ITERS) + 3;
-    // repulsion (all pairs)
+    // repulsion (all pairs); two galaxy cores push apart CORE_REPEL times harder
     for (let i = 0; i < n; i++) {
       const pi = i * 3;
       for (let j = i + 1; j < n; j++) {
@@ -169,7 +217,8 @@ function computeLayout(ids, links, nodeVectors) {
         const dx = arr[i][0] - arr[j][0], dy = arr[i][1] - arr[j][1], dz = arr[i][2] - arr[j][2];
         const d2 = dx * dx + dy * dy + dz * dz;
         const d = Math.sqrt(d2) || 1;
-        const f = Math.min(REP / d2, maxStep) / d; // direction-scaled, step-capped
+        const boost = centerFlag[i] && centerFlag[j] ? CORE_REPEL : 1;
+        const f = Math.min(REP * boost / d2, maxStep) / d; // direction-scaled, step-capped
         disp[pi] += dx * f; disp[pi + 1] += dy * f; disp[pi + 2] += dz * f;
         disp[pj] -= dx * f; disp[pj + 1] -= dy * f; disp[pj + 2] -= dz * f;
       }
@@ -189,6 +238,13 @@ function computeLayout(ids, links, nodeVectors) {
       a[0] += clampStep(disp[p], maxStep) - a[0] * GRAV;
       a[1] += clampStep(disp[p + 1], maxStep) - a[1] * GRAV;
       a[2] += clampStep(disp[p + 2], maxStep) - a[2] * GRAV;
+      const c = memberCore[i]; // galaxy drift: member eases toward its project core
+      if (c >= 0) {
+        const b = arr[c];
+        a[0] += (b[0] - a[0]) * GALAXY_PULL;
+        a[1] += (b[1] - a[1]) * GALAXY_PULL;
+        a[2] += (b[2] - a[2]) * GALAXY_PULL;
+      }
     }
   }
   for (let i = 0; i < n; i++) {

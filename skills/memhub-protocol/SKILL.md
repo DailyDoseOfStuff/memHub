@@ -38,7 +38,9 @@ memhub_create_node { type: "concept", label: "auth rate limiter" }
 memhub_link_nodes { source: "project:myapp", target: "concept:auth-rate-limiter" }
 ```
 
-Node types: `project`, `file`, `concept`, `person`, `decision`, `session`, `note`. Ids are deterministic (`project:memhub`, `file:c:/…/app.js`), so `memhub_save_note`/`memhub_find_nodes` accepts either an id or plain text ids you can infer from labels.
+Node types: `project`, `file`, `function`, `variable`, `concept`, `person`, `decision`, `session`, `note`. Ids are deterministic (`project:memhub`, `file:c:/…/app.js`, `function:c:/…/store.js::upsertnode`), so `memhub_save_note`/`memhub_find_nodes` accepts either an id or plain text ids you can infer from labels.
+
+The full code knowledge graph (functions/variables per project, `defines`/`used-in`/`contains` edges) is built by `node tools/codegraph.js` — re-run anytime, idempotent. The web UI has a project dropdown that filters the 3D graph to one project's galaxy.
 
 ## Session end: handoff note
 

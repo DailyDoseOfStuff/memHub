@@ -10,11 +10,15 @@
   const root = typeof window !== 'undefined' ? window : globalThis;
   const MIN_COS = 0.35, KNN_K = 6, MAX_SIM_NODES = 2000;
   const COORDS = ['x', 'y', 'z', 'vx', 'vy', 'vz'];
-  const TYPE = { project: '#a78bfa', file: '#60a5fa', concept: '#f472b6', person: '#fbbf24', decision: '#34d399', session: '#f87171', note: '#94a3b8' };
+  // graphify-derived star-map palette: saturated type colours on deep navy
+  const TYPE = { project: '#a78bfa', file: '#60a5fa', function: '#22d3ee', variable: '#2dd4bf', concept: '#f472b6', person: '#fbbf24', decision: '#34d399', session: '#f87171', note: '#94a3b8' };
   const idOf = (x) => (x && typeof x === 'object' ? x.id : x);
   const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
   const escLabel = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ESC[c]);
-  const communityColor = (i) => `hsl(${((i * 137.508) % 360).toFixed(2)},68%,62%)`;
+  // graphify Tableau-10 community palette (exporters/base.py COMMUNITY_COLORS)
+  const PALETTE = ['#4E79A7', '#F28E2B', '#E15759', '#76B7B2', '#59A14F', '#EDC948', '#B07AA1', '#FF9DA7', '#9C755F', '#BAB0AC'];
+  const communityColor = (i) => PALETTE[Math.abs(i) % PALETTE.length];
+  const fmtVal = (v) => (typeof v === 'number' ? (Math.round(v * 100) / 100).toString() : null);
 
   // ---- vector math ----
   function cosine(a, b) {
@@ -130,14 +134,23 @@
       this._container = container;
 
       this.kg = new root.ForceGraph3D(container);
-      this.kg.backgroundColor('#05070c').showNavInfo(false)
+      // transparent canvas: the nebula/starfield depth lives in CSS behind it
+      this.kg.backgroundColor('rgba(0,0,0,0)').showNavInfo(false)
         .nodeRelSize(4.4)
-        .nodeVal((n) => 2.2 + Math.sqrt(n._deg || 0) * 1.1)
-        .nodeColor((n) => n._color || '#8b949e')
-        .nodeLabel((n) => `${escLabel(n.label)} [${escLabel(n.type)}]`)
-        .linkColor((l) => (l.sim ? 'rgba(140,122,255,0.55)' : 'rgba(170,184,204,0.30)'))
-        .linkWidth((l) => (l.sim ? Math.max(0.3, l.sim * 2.4) : 0.3))
+        .nodeVal((n) => (n._proj ? 9 : 2.2 + Math.sqrt(n._deg || 0) * 1.1)) // project cores are the big stars
+        .nodeColor((n) => n._color || '#8b929d')
+        .nodeLabel((n) => {
+          const desc = n.meta && typeof n.meta === 'object' && typeof n.meta.desc === 'string' ? n.meta.desc.trim() : '';
+          return `${escLabel(n.label)} [${escLabel(n.type)}]${desc ? `<br><span style="color:#9aa3ae;white-space:pre-wrap">${escLabel(desc)}</span>` : ''}`;
+        })
+        .linkColor((l) => (l.sim ? `rgba(129,140,248,${(0.30 + l.sim * 0.45).toFixed(2)})` : 'rgba(170,184,204,0.30)'))
+        .linkWidth((l) => (l.sim ? Math.max(0.3, l.sim * 2.4) : Math.min(3.2, 0.3 + ((l.val || 1) - 1) * 0.7)))
         .linkOpacity(0.75)
+        .linkLabel((l) => {
+          if (l.sim) return `similarity ${fmtVal(l.sim) || l.sim}`;
+          if (l.val != null) return `weight ${fmtVal(l.val)}`;
+          return null;
+        })
         .onNodeClick((node) => {
           if (this._clickTimer && this._lastClickId === node.id) {
             clearTimeout(this._clickTimer);
@@ -200,8 +213,9 @@
       this._render();
     }
 
-    setFilter(types) {
+    setFilter(types, allowedIds) {
       this.visibleTypes = types;
+      this.allowedIds = allowedIds || null; // optional project-galaxy filter (Set of node ids)
       this._applyVisibility(); // visibility only: no reheat, no graphData rebuild
     }
 
@@ -247,8 +261,8 @@
         }
         if (usedServer) {
           for (const l of this._sv.links) {
-            links.push(l.real ? { source: l.source, target: l.target, sim: 0 }
-              : { source: l.source, target: l.target, sim: l.w || l.sim || 1 });
+            if (l.real) links.push({ source: l.source, target: l.target, sim: 0, real: 1, val: l.w });
+            else links.push({ source: l.source, target: l.target, sim: l.w || l.sim || 1, val: l.w || l.sim || 1 });
           }
         } else {
         for (const e of edgesIn) {
@@ -257,7 +271,8 @@
           const a = s < t ? s : t, b = s < t ? t : s, pair = a + '\u0000' + b;
           if (seen.has(pair)) continue; // real edge wins, one link per pair
           seen.add(pair);
-          links.push({ source: a, target: b, sim: 0 });
+          const w = typeof e.weight === 'number' && e.weight > 0 ? e.weight : 1;
+          links.push({ source: a, target: b, sim: 0, real: 1, val: w });
         }
         const vec = {};
         for (const id of Object.keys(this._vec || {})) {
@@ -268,7 +283,7 @@
           const pair = l.source + '\u0000' + l.target;
           if (seen.has(pair)) continue;
           seen.add(pair);
-          links.push({ source: l.source, target: l.target, sim: l.sim });
+          links.push({ source: l.source, target: l.target, sim: l.sim, val: l.sim });
         }
         }
         const degree = new Map();
@@ -288,20 +303,28 @@
           n.z = sv.positions[n.id][2];
         }
         n._deg = cache.degree.get(n.id) || 0;
+        n._proj = n.type === 'project'; // galaxy core -> big white star
         const g = cache.groups.get(n.id);
-        n._color = g >= 0 ? communityColor(g) : TYPE[n.type] || '#8b949e';
+        n._color = g >= 0 ? communityColor(g) : TYPE[n.type] || '#8b929d';
         return n;
       });
       this._nodesById = new Map(nodes.map((n) => [n.id, n]));
-      const links = cache.links.map((l) => ({ source: l.source, target: l.target, sim: l.sim }));
+      const links = cache.links.map((l) => ({ source: l.source, target: l.target, sim: l.sim, real: l.real, val: l.val }));
       this.kg.graphData({ nodes, links }); // fresh link objects: d3 mutates source/target to refs
       this.kg.refresh(); // re-evaluate accessors after data/filter changes
       this._applyVisibility();
     }
 
     _applyVisibility() {
-      const nodes = this._nodesById, types = this.visibleTypes, focus = this.focusedIds;
-      const visible = (id) => { const n = nodes.get(id); return !!n && (!types || types.includes(n.type)) && (!focus || focus.has(id)); };
+      const nodes = this._nodesById, types = this.visibleTypes, focus = this.focusedIds, allowed = this.allowedIds;
+      const visible = (id) => {
+        const n = nodes.get(id);
+        if (!n) return false;
+        if (types && !types.includes(n.type)) return false;
+        if (allowed && !allowed.has(id)) return false;
+        if (focus && !focus.has(id)) return false;
+        return true;
+      };
       this.kg.nodeVisibility((n) => visible(n.id));
       this.kg.linkVisibility((l) => visible(idOf(l.source)) && visible(idOf(l.target)));
       this.kg.refresh();

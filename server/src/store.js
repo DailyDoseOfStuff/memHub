@@ -138,7 +138,7 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-const NODE_TYPES = new Set(['project', 'file', 'concept', 'person', 'decision', 'session', 'note']);
+const NODE_TYPES = new Set(['project', 'file', 'concept', 'person', 'decision', 'session', 'note', 'function', 'variable']);
 
 function slugify(label) {
   return String(label).toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
@@ -148,7 +148,13 @@ function sanitizePath(label) {
   return String(label).toLowerCase().trim().replace(/\\/g, '/');
 }
 
-function nodeIdFor(type, label) {
+function nodeIdFor(type, label, meta) {
+  // Code symbol nodes (codegraph importer): scope the id to the defining file
+  // path so `init` in two projects/files never collides. Label stays the
+  // human-readable name; meta.file carries the unique path.
+  if ((type === 'function' || type === 'variable') && meta && typeof meta.file === 'string' && meta.file.trim()) {
+    return `${type}:${sanitizePath(meta.file)}::${slugify(label)}`;
+  }
   const sanitized = type === 'file' || type === 'project' ? sanitizePath(label) : slugify(label);
   return `${type}:${sanitized}`;
 }
@@ -225,7 +231,7 @@ function closeForExit() {
 function upsertNode(type, label, meta) {
   if (!NODE_TYPES.has(type)) throw { code: 400, error: `unknown type: ${type}` };
   const hasMeta = !!meta && typeof meta === 'object' && Object.keys(meta).length > 0;
-  const id = nodeIdFor(type, label);
+  const id = nodeIdFor(type, label, meta);
   const existing = store.nodes[id];
   if (existing) {
     existing.label = label;
@@ -504,8 +510,9 @@ function layoutReady(storeObj) {
     const e = s.nodes[id].embedding;
     if (e && Array.isArray(e.v) && e.v.length) vec[id] = { hash: e.hash, v: e.v };
   }
+  const types = nodeTypesOf(s);
   const links = layout.buildLinks(s.nodes, vec, s.edges);
-  const hash = layout.layoutHashStore(vec, links);
+  const hash = layout.layoutHashStore(vec, links, Object.keys(types).length ? types : undefined);
   if (s.layout && s.layout.hash === hash) {
     return { hash, positions: s.layout.positions, links: s.layout.links, status: 'ready' };
   }
@@ -535,6 +542,14 @@ function ensureLayout() {
   return computeAndStoreLayout(s, targetHash);
 }
 
+// Sorted, JSON-stable type map: galaxy clustering depends on it, so it must be
+// deterministic for both the layout hash and the relaxation itself.
+function nodeTypesOf(s) {
+  const types = {}; // pre-sorted insertion order (Object.keys(s.nodes).sort())
+  for (const id of Object.keys(s.nodes).sort()) types[id] = s.nodes[id].type;
+  return types;
+}
+
 function computeAndStoreLayout(s, expectedHash) {
   // rebuild inputs (state may have moved since the hash was taken)
   const ready = layoutReady(s);
@@ -544,9 +559,10 @@ function computeAndStoreLayout(s, expectedHash) {
     const e = s.nodes[id].embedding;
     if (e && Array.isArray(e.v) && e.v.length) vec[id] = { hash: e.hash, v: e.v };
   }
+  const types = nodeTypesOf(s);
   const links = layout.buildLinks(s.nodes, vec, s.edges);
   const ids = Object.keys(s.nodes).sort();
-  const { hash, positions } = layout.computeLayout(ids, links, vec);
+  const { hash, positions } = layout.computeLayout(ids, links, vec, types);
   if (hash !== expectedHash) return layoutReady(s); // raced with a write; next poll retries
   s.layout.hash = hash;
   s.layout.positions = positions;

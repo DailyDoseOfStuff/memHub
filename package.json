@@ -1,6 +1,6 @@
 {
   "name": "memhub",
-  "version": "1.0.0",
+  "version": "1.3.0",
   "description": "Cross-model memory and knowledge-graph hub for AI coding agents. Local web UI + MCP server, zero dependencies.",
   "private": true,
   "type": "commonjs",

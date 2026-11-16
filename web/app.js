@@ -17,6 +17,8 @@
   const TYPE_COLORS = {
     project: '#a78bfa',
     file: '#60a5fa',
+    function: '#22d3ee',
+    variable: '#2dd4bf',
     concept: '#f472b6',
     person: '#fbbf24',
     decision: '#34d399',
@@ -79,7 +81,9 @@
     graphData = JSON.parse(text);
     $('graph-empty').classList.toggle('hidden', graphData.nodes.length > 0);
     forceGraph.setData(graphData);
-    forceGraph.setFilter(visibleTypes());
+    renderProjectFilter();
+    applyGraphFilter();
+    renderLibrary();
     if (selectedNodeId && !graphData.nodes.find((n) => n.id === selectedNodeId)) {
       selectedNodeId = null;
       renderSidebar();
@@ -108,9 +112,48 @@
     });
   }
 
+  /* ---------- project filter (galaxy membership, undirected BFS) ---------- */
+  let projectFilterId = '';
+  // Keep the membership set per graph snapshot so refreshes don't recompute.
+  let lastMembershipKey = '';
+
+  function projectMembers(pid) {
+    const nodes = graphData.nodes || [], edges = graphData.edges || [];
+    const key = `${pid}|${nodes.length}|${edges.length}`;
+    if (key === lastMembershipKey && window.__memhubMembers) return window.__memhubMembers;
+    // containment edges only: "related" links between projects would flood
+    // the BFS across every galaxy in the store.
+    const STRUCTURAL = new Set(['contains', 'defines', 'used-in']);
+    const adj = new Map();
+    for (const e of edges) {
+      if (!STRUCTURAL.has(e.type)) continue;
+      const s = e.source, t = e.target;
+      if (!adj.has(s)) adj.set(s, new Set());
+      if (!adj.has(t)) adj.set(t, new Set());
+      adj.get(s).add(t); adj.get(t).add(s);
+    }
+    const seen = new Set([pid]);
+    const frontier = [pid];
+    while (frontier.length) {
+      const cur = frontier.pop();
+      for (const nb of adj.get(cur) || []) {
+        if (!seen.has(nb)) { seen.add(nb); frontier.push(nb); }
+      }
+    }
+    window.__memhubMembers = seen;
+    lastMembershipKey = key;
+    return seen;
+  }
+
+  function applyGraphFilter() {
+    const allowed = projectFilterId ? projectMembers(projectFilterId) : null;
+    forceGraph.setFilter(visibleTypes(), allowed);
+  }
+
   async function selectNode(id) {
     selectedNodeId = id;
     if (id) pushRecent(id);
+    renderLibrary(); // keep the library column's active row in sync
     location.hash = id ? '#' + encodeURIComponent(id) : '';
     if (id) {
       try {
@@ -126,7 +169,112 @@
       renderSidebar();
     }
     forceGraph.select(id);
-    forceGraph.setFilter(visibleTypes());
+    applyGraphFilter();
+  }
+
+  /* ---------- project filter dropdown ---------- */
+  function renderProjectFilter() {
+    const sel = $('project-filter');
+    if (!sel) return;
+    const projects = (graphData.nodes || []).filter((n) => n.type === 'project')
+      .sort((a, b) => a.label.localeCompare(b.label));
+    const current = sel.value;
+    sel.innerHTML = '<option value="">All projects</option>' +
+      projects.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('');
+    if (current && projects.some((p) => p.id === current)) sel.value = current;
+  }
+
+  /* ---------- library column: nodes grouped by project galaxy ---------- */
+  // "What is stored on each node": desc meta wins, else first meta pair, else
+  // attached-note count (graphData.notes already carries every note).
+  function storedSummary(n, noteCount) {
+    if (n.meta && typeof n.meta.desc === 'string' && n.meta.desc.trim()) return n.meta.desc.trim();
+    if (n.meta && Object.keys(n.meta).length) {
+      const [k, v] = Object.entries(n.meta)[0];
+      return `${k}: ${String(v).slice(0, 42)}`;
+    }
+    if (noteCount) return `${noteCount} note${noteCount === 1 ? '' : 's'} stored`;
+    return n.type === 'project' ? 'Galaxy core - no context yet' : 'No stored context yet';
+  }
+
+  let libOpenSet = null; // null = all open
+  let libQuery = '';
+
+  function renderLibrary() {
+    const body = $('library-body');
+    if (!body) return;
+    const q = libQuery.toLowerCase();
+    const nodes = graphData.nodes || [];
+    const edges = graphData.edges || [];
+    const noteCount = {};
+    for (const n of graphData.notes || []) {
+      if (n.parent) noteCount[n.parent] = (noteCount[n.parent] || 0) + 1;
+    }
+    // first project wins membership (mirrors layout.js galaxy rule)
+    const projectIds = nodes.filter((n) => n.type === 'project').map((n) => n.id);
+    const projectSet = new Set(projectIds);
+    const memberOf = new Map();
+    for (const e of edges) {
+      if (projectSet.has(e.source) && !projectSet.has(e.target) && !memberOf.has(e.target)) memberOf.set(e.target, e.source);
+      else if (projectSet.has(e.target) && !projectSet.has(e.source) && !memberOf.has(e.source)) memberOf.set(e.source, e.target);
+    }
+    const byProject = new Map(projectIds.map((id) => [id, []]));
+    const orphans = [];
+    for (const n of nodes) {
+      if (n.type === 'project') continue;
+      let p = memberOf.get(n.id);
+      // codegraph symbols carry meta.project (they link to their file, not the project)
+      if (!p && n.meta && typeof n.meta.project === 'string' && projectSet.has(n.meta.project)) p = n.meta.project;
+      (p && byProject.has(p) ? byProject.get(p) : orphans).push(n);
+    }
+    const matches = (n) => {
+      if (!q) return true;
+      return String(n.label).toLowerCase().includes(q) ||
+        String(n.type).toLowerCase().includes(q) ||
+        storedSummary(n, noteCount[n.id] || 0).toLowerCase().includes(q);
+    };
+    const row = (n) => {
+      const nc = noteCount[n.id] || 0;
+      return `<div class="lib-node${selectedNodeId === n.id ? ' active' : ''}" data-id="${esc(n.id)}">
+        <span class="swatch" style="background:${TYPE_COLORS[n.type] || '#8b949e'}"></span>
+        <span class="lib-txt"><span class="lib-label">${esc(n.label)}</span><span class="lib-sub">${esc(storedSummary(n, nc))}</span></span>
+      </div>`;
+    };
+    const groups = projectIds
+      .map((pid) => ({ node: nodes.find((n) => n.id === pid), members: byProject.get(pid) }))
+      .filter((g) => g.node);
+    if (orphans.length) groups.push({ node: null, members: orphans });
+    const total = nodes.filter(matches).length;
+    body.innerHTML = groups.map((g) => {
+      const members = g.members.filter(matches);
+      const inGroup = g.node && matches(g.node);
+      if (!members.length && !inGroup) return '';
+      const open = libOpenSet ? libOpenSet.has(g.node ? g.node.id : '__orphans') : true;
+      const id = g.node ? esc(g.node.id) : '__orphans';
+      const dot = g.node ? `<span class="swatch" style="background:${TYPE_COLORS.project}"></span>` : '<span class="swatch" style="background:#8b949e"></span>';
+      const label = g.node ? esc(g.node.label) : 'Unassigned stars';
+      const sub = g.node ? storedSummary(g.node, noteCount[g.node.id] || 0) : '';
+      return `<div class="lib-group${open ? ' open' : ''}">
+        <div class="lib-head" data-gid="${id}">
+          ${dot}<span class="lib-txt"><span class="lib-label">${label}</span>${sub ? `<span class="lib-sub">${esc(sub)}</span>` : ''}</span>
+          <span class="lib-count">${members.length + (g.node && 1 || 0)}</span><span class="lib-caret">${open ? '&#9662;' : '&#9656;'}</span>
+        </div>
+        ${g.node && inGroup ? row(g.node) : ''}
+        ${members.map(row).join('')}
+      </div>`;
+    }).join('') || `<p class="lib-empty">${total ? 'No matches' : 'No nodes yet'}</p>`;
+
+    body.querySelectorAll('.lib-node').forEach((r) => bindRow(r, () => selectNode(r.dataset.id)));
+    body.querySelectorAll('.lib-head').forEach((h) =>
+      h.addEventListener('click', () => {
+        const gid = h.dataset.gid;
+        if (libOpenSet === null) {
+          libOpenSet = new Set();
+          body.querySelectorAll('.lib-head').forEach((x) => libOpenSet.add(x.dataset.gid));
+        }
+        if (libOpenSet.has(gid)) libOpenSet.delete(gid); else libOpenSet.add(gid);
+        renderLibrary();
+      }));
   }
 
   /* ---------- recents trail ---------- */
@@ -151,7 +299,8 @@
 
   /* ---------- sidebar ---------- */
   function chip(type) {
-    return `<span class="chip" style="background:${TYPE_COLORS[type] || '#8b949e'}">${esc(type)}</span>`;
+    const color = TYPE_COLORS[type] || '#8b929d';
+    return `<span class="chip" style="outline-color:${color};color:${color};border:1px solid ${color}">${esc(type)}</span>`;
   }
 
   function relDate(iso) {
@@ -183,7 +332,7 @@
       .map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(String(v))}</td></tr>`)
       .join('');
     const nbRows = (neighbors || [])
-      .map((n) => `<div class="row" data-id="${esc(n.id)}"><span class="swatch" style="width:8px;height:8px;border-radius:50%;background:${TYPE_COLORS[n.type] || '#8b949e'}"></span><span class="label">${esc(n.label)}</span><span class="nb-type">${esc(n.type)}</span></div>`)
+      .map((n) => `<div class="row" data-id="${esc(n.id)}"><span class="swatch" style="width:8px;height:8px;border-radius:50%;background:${TYPE_COLORS[n.type] || '#8b929d'}"></span><span class="label">${esc(n.label)}</span><span class="nb-val">bond ${esc(n.value != null ? n.value : 1)}</span><span class="nb-type">${esc(n.type)}</span></div>`)
       .join('') || '<p style="color:var(--muted);font-size:12px">No connections yet.</p>';
     const noteRows = (notes || []).slice().reverse()
       .map((n) => `
@@ -215,6 +364,7 @@
         <div class="id">${esc(node.id)}</div>
         <div style="color:var(--muted);font-size:11px">updated ${relDate(node.updatedAt)}</div>
       </section>
+      ${detail.description ? `<section><h3>Description</h3><p class="node-desc">${esc(detail.description)}</p></section>` : ''}
       ${originSection}
       ${metaRows ? `<section><h3>Meta</h3><table class="meta-table">${metaRows}</table></section>` : ''}
       <section><h3>Connections (${(neighbors || []).length})</h3><div class="nb-list">${nbRows}</div></section>
@@ -340,6 +490,31 @@
     });
   }
 
+  // Token-savings dashboard: total ledger + per-session rollups, the numbers
+  // behind the topbar savings bar (GET /api/tokens, populated by budgeted recall).
+  async function modalDashboard() {
+    const t = await api('/api/tokens');
+    const all = (t.all && typeof t.all === 'object') ? t.all : { calls: 0, used: 0, saved: 0 };
+    const total = all.saved + all.used;
+    const pct = total > 0 ? Math.round((all.saved / total) * 100) : 0;
+    const boxes = [
+      ['tokens saved', fmtTok(all.saved)],
+      ['tokens spent', fmtTok(all.used)],
+      ['recall calls', String(all.calls)],
+      ['saved', pct + '%'],
+    ].map(([lbl, n]) => `<div class="stat-box"><div class="num">${esc(n)}</div><div class="lbl">${lbl}</div></div>`).join('');
+    const sessions = Object.entries(t.sessions || {})
+      .sort((a, b) => b[1].saved - a[1].saved || (a[0] < b[0] ? -1 : 1));
+    const rows = sessions
+      .map(([k, v]) => `<tr${k === sessionKey() ? ' class="clickable"' : ''}><td>${esc(k)}${k === sessionKey() ? ' (this tab)' : ''}</td><td>${v.calls}</td><td>${fmtTok(v.used)}</td><td>${fmtTok(v.saved)}</td><td>${relDate(v.lastAt)}</td></tr>`)
+      .join('') || '<tr><td colspan="5" style="color:var(--muted)">no budgeted recall calls yet</td></tr>';
+    openModal(`
+      <h2>Token savings dashboard</h2>
+      <div class="stats-grid">${boxes}</div>
+      <p style="font-size:12px;color:var(--muted);margin-bottom:12px">Every budgeted recall compares what the full-fat context would have cost vs what actually shipped. Estimates at ~4 chars/token.</p>
+      <table class="data"><thead><tr><th>Session</th><th>calls</th><th>used</th><th>saved</th><th>last use</th></tr></thead><tbody>${rows}</tbody></table>`);
+  }
+
   async function modalStats() {
     const s = await api('/api/stats');
     const boxes = [['nodes', s.nodes], ['edges', s.edges], ['notes', s.notes]]
@@ -377,7 +552,12 @@
 
     $('type-filters').innerHTML = TYPES.map((t) =>
       `<label><input type="checkbox" value="${t}" checked /><span style="color:${TYPE_COLORS[t]}">${t}</span></label>`).join('');
-    $('type-filters').addEventListener('change', () => forceGraph.setFilter(visibleTypes()));
+    $('type-filters').addEventListener('change', () => applyGraphFilter());
+    const pf = $('project-filter');
+    if (pf) pf.addEventListener('change', () => {
+      projectFilterId = pf.value;
+      applyGraphFilter();
+    });
 
     $('search-input').addEventListener('input', onSearchInput);
     $('search-input').addEventListener('keydown', (e) => {
@@ -389,7 +569,22 @@
     });
 
     $('add-node-btn').addEventListener('click', modalAddNode);
+    $('dashboard-btn').addEventListener('click', modalDashboard);
     $('modal-overlay').addEventListener('click', (e) => { if (e.target === $('modal-overlay')) closeModal(); });
+    $('library-search').addEventListener('input', (e) => {
+      libQuery = e.target.value.trim();
+      renderLibrary();
+    });
+    $('library-collapse').addEventListener('click', () => {
+      const lib = $('library');
+      const gone = lib.classList.toggle('collapsed');
+      $('library-collapse').textContent = gone ? '\u00BB' : '\u00AB';
+      localStorage.setItem('memhub-library', gone ? 'hidden' : 'open');
+    });
+    if (localStorage.getItem('memhub-library') === 'hidden') {
+      $('library').classList.add('collapsed');
+      $('library-collapse').textContent = '\u00BB';
+    }
     $('stats-btn').addEventListener('click', modalStats);
     $('log-btn').addEventListener('click', modalLog);
     $('backup-btn').addEventListener('click', async () => {

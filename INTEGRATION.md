@@ -1,4 +1,4 @@
-﻿# memHub Integration - Plug Into AI Tools
+# memHub Integration - Plug Into AI Tools
 
 ## Overview
 
@@ -34,11 +34,11 @@ memHub gives any AI model one shared, persistent memory: a knowledge graph of pr
 
 Tools exposed over MCP (each returns the same JSON as its REST counterpart):
 
-- `memhub_recall` `{ query, limit? }` - one call at session start: top matched nodes, each with attached notes and neighbor labels
+- `memhub_recall` `{ query, limit?, budget?, session? }` - one call at session start: top matched nodes, each with attached notes and neighbor labels. `budget` (tokens) caps the payload with an honest ledger; `session` groups the call in the savings bar
 - `memHub_save_note` `{ text, parent?, tags?, model?, session? }`
 - `memHub_find_nodes` `{ query, limit? }`
 - `memHub_get_node` `{ id }`
-- `memHub_create_node` `{ type, label, meta? }`
+- `memHub_create_node` `{ type, label, meta? }` - types: `project`, `file`, `function`, `variable`, `concept`, `person`, `decision`, `session`
 - `memHub_link_nodes` `{ source, target, type?, weight? }`
 - `memHub_neighborhood` `{ id, hops? }`
 - `memHub_stats` `{}`
@@ -54,7 +54,7 @@ The MCP server (`server/src/mcp.js`) and the web server (`server/src/api.js`) bo
 One-time setup:
 
 ```
-claude mcp add memHub -- node "C:\Users\Allen\not-hentai\memHub\server\src\mcp.js"
+claude mcp add memHub -- node "C:\path\to\memHub\server\src\mcp.js"
 ```
 
 Alternative: declare it in `.mcp.json` (project scope):
@@ -102,16 +102,105 @@ In `~/.cursor/mcp.json` (standard `mcpServers` shape):
 }
 ```
 
-## Antigravity / Wing / any MCP client
+## Antigravity IDE
+
+In `~/.gemini/antigravity-ide/mcp_config.json` (standard `mcpServers` shape):
+
+```json
+{
+  "mcpServers": {
+    "memhub": {
+      "command": "node",
+      "args": ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+    }
+  }
+}
+```
+
+The Antigravity app (non-IDE) manages MCP servers through its in-app store; use
+the same command there.
+
+## Gemini CLI
+
+In `~/.gemini/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "memhub": {
+      "command": "node",
+      "args": ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+    }
+  }
+}
+```
+
+## Claude Desktop
+
+In `%APPDATA%\Claude\claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "memhub": {
+      "command": "node",
+      "args": ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+    }
+  }
+}
+```
+
+## VS Code / GitHub Copilot (IDE)
+
+In `%APPDATA%\Code\User\mcp.json` (VS Code's MCP shape - `servers`, not `mcpServers`):
+
+```json
+{
+  "servers": {
+    "memhub": {
+      "transport": "stdio",
+      "command": "node",
+      "args": ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+    }
+  }
+}
+```
+
+## Codex CLI
+
+In `~/.codex/config.toml` (TOML, not JSON):
+
+```toml
+[mcp_servers.memhub]
+command = "node"
+args = ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+```
+
+## GitHub Copilot CLI
+
+In `~/.copilot/config.json`:
+
+```json
+{
+  "mcpServers": {
+    "memhub": {
+      "command": "node",
+      "args": ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+    }
+  }
+}
+```
+
+## Any other MCP client
 
 Any MCP client that configures stdio servers with the standard `mcpServers` shape works the same way:
 
 ```json
 {
   "mcpServers": {
-    "memHub": {
+    "memhub": {
       "command": "node",
-      "args": ["C:\\Users\\Allen\\not-hentai\\memHub\\server\\src\\mcp.js"]
+      "args": ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
     }
   }
 }
@@ -119,10 +208,12 @@ Any MCP client that configures stdio servers with the standard `mcpServers` shap
 
 Restart the client after editing its config. If the client cannot find `node` on PATH, use the full path to `node.exe` in `command`/`args`.
 
+Restart the client after editing its config. If the client cannot find `node` on PATH, use the full path to `node.exe` in `command`/`args`.
+
 ## Starting the web UI
 
 ```
-cd C:\Users\Allen\not-hentai\memHub
+cd <path\to>\memHub
 npm start
 ```
 

@@ -269,7 +269,7 @@ async function handleRequest(body) {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'memhub', version: '1.0.0' },
+          serverInfo: { name: 'memhub', version: '1.3.0' },
         },
       });
     }

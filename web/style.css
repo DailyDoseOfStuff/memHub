@@ -1,13 +1,16 @@
 ﻿:root {
-  --bg: #0b0e14;
-  --panel: #11151c;
-  --panel2: #161b24;
-  --border: #1e2530;
-  --text: #e2e8f0;
-  --muted: #64748b;
-  --accent: #7c6cf0;
-  --accent-soft: rgba(124, 108, 240, 0.15);
-  --danger: #f87171;
+  /* graphify-derived galaxy palette (AppData/.../graphify/exporters/html.py) */
+  --bg: #0f0f1a;
+  --panel: #14142a;
+  --panel2: #1a1a2e;
+  --border: #2a2a4e;
+  --border-strong: #3a3a5e;
+  --text: #e0e0e0;
+  --muted: #8a8ab0;
+  --accent: #4E79A7;
+  --accent-soft: rgba(78, 121, 167, 0.18);
+  --indigo: #6366f1;
+  --danger: #E15759;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -48,7 +51,7 @@ input, textarea, select { font: inherit; color: inherit; }
 }
 
 .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
-.dot.on { background: #34d399; box-shadow: 0 0 6px #34d39988; }
+.dot.on { background: #e8eaed; box-shadow: 0 0 6px #ffffff88; }
 .dot.off { background: var(--danger); }
 
 .search-wrap { position: relative; width: 340px; flex-shrink: 0; }
@@ -122,7 +125,7 @@ input, textarea, select { font: inherit; color: inherit; }
   position: absolute;
   inset: 0 auto 0 0;
   width: 0%;
-  background: linear-gradient(90deg, rgba(46, 204, 113, 0.25), rgba(46, 204, 113, 0.45));
+  background: linear-gradient(90deg, rgba(232, 234, 237, 0.25), rgba(255, 255, 255, 0.55));
   transition: width 0.6s ease;
   pointer-events: none;
 }
@@ -141,14 +144,26 @@ input, textarea, select { font: inherit; color: inherit; }
 /* ---------- buttons ---------- */
 .btn {
   padding: 6px 12px;
-  background: var(--panel2);
-  border: 1px solid var(--border);
+  background: rgba(26, 26, 46, 0.65);
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
   font-size: 13px;
   white-space: nowrap;
+  backdrop-filter: blur(6px);
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
 }
-.btn:hover { border-color: var(--accent); }
-.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.btn:hover {
+  border-color: var(--accent);
+  background: rgba(78, 121, 167, 0.16);
+  box-shadow: 0 0 12px rgba(99, 102, 241, 0.25);
+}
+.btn.primary {
+  background: linear-gradient(180deg, #5b8ac2, #4E79A7);
+  border-color: #6b93c4;
+  color: #fff;
+  font-weight: 600;
+}
+.btn.primary:hover { box-shadow: 0 0 16px rgba(78, 121, 167, 0.55); }
 .btn.danger { color: var(--danger); border-color: var(--danger); }
 .btn.subtle { border-color: transparent; background: transparent; color: var(--muted); }
 .btn.subtle:hover { color: var(--text); }
@@ -160,11 +175,75 @@ input, textarea, select { font: inherit; color: inherit; }
   position: relative;
   flex: 1;
   min-width: 0;
-  background: radial-gradient(circle at 50% 40%, #10141d 0%, var(--bg) 70%);
+  /* layered nebula depth: indigo + steel-blue gas clouds, bright core, vignette */
+  background:
+    radial-gradient(ellipse 70% 55% at 72% 18%, rgba(99, 102, 241, 0.16), transparent 62%),
+    radial-gradient(ellipse 55% 45% at 18% 78%, rgba(78, 121, 167, 0.14), transparent 60%),
+    radial-gradient(ellipse 40% 35% at 45% 45%, rgba(244, 114, 182, 0.06), transparent 70%),
+    radial-gradient(ellipse 90% 70% at 50% 50%, #171730 0%, #0f0f1a 68%),
+    #0f0f1a;
 }
+
+/* dust of distant stars over the nebula; two parallax layers drifting apart
+   for depth. Pure decoration, never eats clicks. Paused when tab hidden. */
+#starfield {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+  background-image:
+    radial-gradient(1px 1px at 12% 24%, rgba(255, 255, 255, 0.85), transparent 55%),
+    radial-gradient(1px 1px at 68% 8%, rgba(255, 255, 255, 0.60), transparent 55%),
+    radial-gradient(2px 2px at 84% 38%, rgba(255, 255, 255, 0.75), transparent 55%),
+    radial-gradient(1px 1px at 34% 62%, rgba(255, 255, 255, 0.55), transparent 55%),
+    radial-gradient(1px 1px at 52% 88%, rgba(255, 255, 255, 0.65), transparent 55%),
+    radial-gradient(2px 2px at 8% 78%, rgba(255, 255, 255, 0.45), transparent 55%),
+    radial-gradient(1px 1px at 92% 70%, rgba(255, 255, 255, 0.70), transparent 55%),
+    radial-gradient(1px 1px at 22% 44%, rgba(255, 255, 255, 0.50), transparent 55%),
+    radial-gradient(1.5px 1.5px at 44% 18%, rgba(255, 255, 255, 0.60), transparent 55%),
+    radial-gradient(1px 1px at 76% 56%, rgba(255, 255, 255, 0.40), transparent 55%),
+    radial-gradient(1px 1px at 60% 32%, rgba(255, 255, 255, 0.55), transparent 55%),
+    radial-gradient(1px 1px at 30% 94%, rgba(255, 255, 255, 0.45), transparent 55%);
+  opacity: 0.8;
+  animation: twinkle 7s ease-in-out infinite alternate;
+}
+/* nearer dust: larger, bluer, slow horizontal drift -> parallax depth */
+#starfield::before {
+  content: '';
+  position: absolute;
+  inset: -20% -40%;
+  background-image:
+    radial-gradient(2px 2px at 18% 30%, rgba(165, 180, 252, 0.55), transparent 55%),
+    radial-gradient(2.5px 2.5px at 62% 64%, rgba(255, 255, 255, 0.45), transparent 55%),
+    radial-gradient(2px 2px at 82% 14%, rgba(165, 180, 252, 0.40), transparent 55%),
+    radial-gradient(2px 2px at 38% 82%, rgba(255, 255, 255, 0.35), transparent 55%),
+    radial-gradient(3px 3px at 70% 40%, rgba(165, 180, 252, 0.30), transparent 55%),
+    radial-gradient(2px 2px at 8% 55%, rgba(255, 255, 255, 0.40), transparent 55%);
+  animation: drift 90s linear infinite alternate;
+}
+/* faint indigo gas wisps: the third depth layer, slowest */
+#starfield::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 35% 25% at 30% 30%, rgba(99, 102, 241, 0.10), transparent 70%),
+    radial-gradient(ellipse 28% 22% at 75% 65%, rgba(78, 121, 167, 0.09), transparent 70%);
+  animation: drift 160s linear infinite alternate-reverse;
+}
+@keyframes twinkle {
+  0% { opacity: 0.45; }
+  100% { opacity: 0.9; }
+}
+@keyframes drift {
+  0% { transform: translate3d(-2%, -1%, 0); }
+  100% { transform: translate3d(2%, 1%, 0); }
+}
+
 #graph-3d {
   position: absolute;
   inset: 0;
+  filter: drop-shadow(0 0 12px rgba(120, 128, 140, 0.10));
 }
 #graph-3d canvas { display: block; }
 
@@ -187,6 +266,87 @@ input, textarea, select { font: inherit; color: inherit; }
   z-index: 5;
 }
 
+/* ---------- library column: nodes by project galaxy (graphify-style) ---------- */
+#library {
+  width: 280px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: rgba(26, 26, 46, 0.72);
+  backdrop-filter: blur(10px);
+  border-right: 1px solid var(--border);
+  transition: width 0.2s ease, padding 0.2s ease;
+  overflow: hidden;
+}
+#library.collapsed { width: 0; border-right-width: 0; }
+#library-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px 6px;
+}
+.lib-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.10em;
+  color: var(--muted);
+}
+#library-search {
+  margin: 0 12px 8px;
+  padding: 6px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  outline: none;
+  font-size: 12px;
+}
+#library-search:focus { border-color: var(--accent); }
+#library-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 8px 12px;
+}
+.lib-empty { color: var(--muted); font-size: 12px; padding: 8px; }
+.lib-group { margin-bottom: 4px; }
+.lib-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.lib-head:hover { background: var(--accent-soft); border-color: var(--border); }
+.lib-node {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px 4px 20px;
+  border-radius: 6px;
+  cursor: pointer;
+  border-left: 2px solid transparent;
+}
+.lib-node:hover { background: var(--accent-soft); }
+.lib-node.active { background: var(--accent-soft); border-left-color: var(--accent); }
+.lib-txt { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.lib-label {
+  font-size: 12.5px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lib-sub {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lib-count { font-size: 10px; color: var(--muted); }
+.lib-caret { font-size: 9px; color: var(--muted); width: 10px; }
+
 /* ---------- recents trail (second-brain hop strip) ---------- */
 #recents {
   position: absolute;
@@ -197,7 +357,7 @@ input, textarea, select { font: inherit; color: inherit; }
   gap: 6px;
   flex-wrap: wrap;
   max-width: min(70%, 560px);
-  background: rgba(17, 21, 28, 0.88);
+  background: rgba(20, 20, 42, 0.88);
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 6px 8px;
@@ -225,7 +385,7 @@ input, textarea, select { font: inherit; color: inherit; }
   bottom: 0;
   width: 340px;
   border-left: 1px solid var(--border);
-  background: rgba(17, 21, 28, 0.97);
+  background: rgba(20, 20, 42, 0.97);
   box-shadow: -12px 0 32px rgba(0, 0, 0, 0.45);
   overflow-y: auto;
   padding: 16px;
@@ -292,7 +452,10 @@ input, textarea, select { font: inherit; color: inherit; }
 .nb-list .row { cursor: pointer; display: flex; align-items: center; gap: 7px; }
 .nb-list .row:hover { border-color: var(--accent); }
 .nb-list .row .nb-type { font-size: 10px; color: var(--muted); margin-left: auto; }
+.nb-list .row .nb-val { font-size: 10px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; }
 .nb-list .row .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+#sidebar .node-desc { font-size: 12.5px; line-height: 1.55; color: #d5d9e0; word-break: break-word; }
 
 .notes .note { font-size: 12.5px; }
 .notes .note .note-text { white-space: pre-wrap; word-break: break-word; }
@@ -316,7 +479,7 @@ input, textarea, select { font: inherit; color: inherit; }
 
 /* Origin: which models/sessions wrote this node's context */
 .origin-models { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
-.chip.origin { background: rgba(124,108,240,0.22); color: #c4b8ff; border: 1px solid rgba(124,108,240,0.45); padding: 2px 9px; border-radius: 20px; font-size: 11px; }
+.chip.origin { background: rgba(232,234,237,0.08); color: #e8eaed; border: 1px solid rgba(232,234,237,0.35); padding: 2px 9px; border-radius: 20px; font-size: 11px; }
 .chip.origin b { margin-left: 5px; opacity: 0.75; font-weight: 700; }
 .origin-session {
   display: flex; align-items: center; gap: 7px;

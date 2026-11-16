@@ -105,7 +105,7 @@ async function handle(req, res, url) {
       const s = store.getStore();
       return respond(res, 200, {
         ok: true,
-        version: '1.0.0',
+        version: '1.3.0',
         counts: {
           nodes: Object.keys(s.nodes).length,
           edges: s.edges.length,
@@ -190,13 +190,25 @@ async function handle(req, res, url) {
         nids.add(e.target);
       }
       nids.delete(id);
-      const neighbors = [...nids].map((n) => s.nodes[n]).filter(Boolean).map(publicNode);
+      // strongest real-edge weight per neighbor: the "bond value" the UI shows
+      const valByNb = new Map();
+      for (const e of edges) {
+        const other = e.source === id ? e.target : e.target === id ? e.source : null;
+        if (!other || other === id) continue;
+        const w = typeof e.weight === 'number' && e.weight > 0 ? e.weight : 1;
+        if (!valByNb.has(other) || w > valByNb.get(other)) valByNb.set(other, w);
+      }
+      const neighbors = [...nids]
+        .map((n) => s.nodes[n])
+        .filter(Boolean)
+        .map((n) => ({ ...publicNode(n), value: valByNb.get(n.id) || 1 }));
       const notes = Object.values(s.notes).filter((n) => n.parent === id);
       return respond(res, 200, {
         node: publicNode(node),
         edges,
         neighbors,
         notes,
+        description: graph.describe(node, s),
         origin: store.nodeOrigin(id),
       });
     }
@@ -292,7 +304,10 @@ async function handle(req, res, url) {
       if (Number.isFinite(budgetParam) && budgetParam > 0) {
         const ranked = await graph.recall(q, limit, embedModule.embed);
         const session = url.searchParams.get('session');
-        return respond(res, 200, { mode: ranked.mode, ranking: ranked.results, ...graph.recallContext(ranked.results, { budget: budgetParam, session }) });
+        const ctx = graph.recallContext(ranked.results, { budget: budgetParam, session });
+        // ctx.rankedHits is the trimmed list that got blocks — ship it so the
+        // ranking array matches the payload and stays inside the budget.
+        return respond(res, 200, { mode: ranked.mode, ranking: ctx.rankedHits, nodes: ctx.nodes, tokens: ctx.tokens });
       }
       const out = await graph.recall(q, limit, embedModule.embed);
       return respond(res, 200, out);

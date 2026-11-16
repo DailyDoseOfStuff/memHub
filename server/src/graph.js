@@ -105,7 +105,10 @@ function search(q, limit) {
         }
       }
     }
-    score += degree.get(node.id) || 0;
+    // Degree tie-breaker, capped and gated on lexical relevance: the symbol
+    // graph gives hub nodes 300+ edges, an uncapped +degree beat every
+    // relevant node for every query. log2 keeps it a gentle nudge.
+    if (score > 0) score += Math.min(8, Math.log2(1 + (degree.get(node.id) || 0)));
     const ts = Date.parse(node.updatedAt || node.createdAt || '') || 0;
     const age = ts ? now - ts : Infinity;
     if (age < 86400000) score += 10;
@@ -220,6 +223,41 @@ function neighborIdList(nid) {
   return ids;
 }
 
+// Budget-mode neighbor rows, token-optimized:
+//   - strongest bond per neighbor (max edge weight), sorted by weight desc —
+//     a truncated list keeps the most meaningful bonds first;
+//   - file labels shrink to their last two path segments ("editor/app.js");
+//     full label stays visible on the node itself, paths in a neighbor list
+//     were the single biggest token sink (~15 tok per entry);
+//   - hard cap per block: a 300-neighbor hub adds nothing past the cap.
+const RECALL_MAX_NEIGHBORS = 40;
+
+function budgetNeighbors(s, nid) {
+  const best = new Map(); // otherId -> max weight
+  for (const e of store.edgesOf(nid)) {
+    const other = e.source === nid ? e.target : e.target === nid ? e.source : null;
+    if (!other || other === nid) continue;
+    const w = typeof e.weight === 'number' && e.weight > 0 ? e.weight : 1;
+    if (!best.has(other) || w > best.get(other)) best.set(other, w);
+  }
+  return [...best]
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, RECALL_MAX_NEIGHBORS)
+    .map(([x, w]) => {
+      const n = s.nodes[x];
+      if (!n) return null;
+      let label = n.label;
+      if (n.type === 'file' && label.includes('/')) {
+        const segs = label.split('/');
+        label = segs.length > 2 ? segs.slice(-2).join('/') : label;
+      }
+      // Compact string row "label*w": no id (absolute paths ~20 tok/row) and
+      // no object keys — the JSON overhead was ~4 tok per row of pure syntax.
+      return `${label}*${w}`;
+    })
+    .filter(Boolean);
+}
+
 const notesForNode = (s, nid) => Object.values(s.notes)
   .filter((n) => n.parent === nid)
   .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
@@ -238,45 +276,46 @@ function fullNodeBlock(s, nid, node) {
 }
 
 // Approx serialized cost: JSON keys/braces overhead + text + per-item costs.
-function blockCost(block, seenLabels) {
+// No seenLabels argument: callers must dedupe the block BEFORE costing it, so
+// the number equals what actually ships. (The old skip-if-seen logic ran
+// after dedupeLabels had already registered every label, silently charging
+// zero for all neighbor labels and corrupting the savings ledger.)
+function blockCost(block) {
   let t = 16;
-  for (const n of block.notes) t += estTokens(n.text) + 14; // tags/model/date overhead
-  for (const nb of block.neighbors) {
-    if (seenLabels && seenLabels.has(nb.label)) continue;
-    t += estTokens(nb.label) + 4;
-  }
+  for (const n of block.notes) t += estTokens(n) + 4; // compact string row
+  for (const nb of block.neighbors) t += estTokens(nb) + 2; // "label*w" string row
   return t;
 }
 
 // Greedily shrink a block to a token ceiling. Returns false when nothing fits.
+// Costs must mirror blockCost exactly (compact string rows).
+function notesCost(block) {
+  return 16 + block.notes.reduce((a, n) => a + estTokens(n) + 4, 0);
+}
+
 function fitBlock(block, maxTokens, stats) {
-  if (maxTokens < 120) return false;
-  let toks = maxTokens;
-  while (block.notes.length > 1 && estTokens(block.notes[block.notes.length - 1].text) + 14 > toks - 16) {
+  if (maxTokens < 48) return false; // 16 header + a couple of neighbor rows
+  while (block.notes.length > 1 && notesCost(block) > maxTokens) {
     block.notes.pop();
     stats.notesDropped++;
   }
-  if (block.notes.length === 1) {
-    const last = block.notes[0];
-    if (estTokens(last.text) + 14 > toks - 16) {
-      const sl = sliceForBudget(last.text.replace(/ \.\.\.\(\+\d+ chars\)$/, ''), Math.max(0, (toks - 32) * CHAR_TOKEN));
-      if (!sl.text || !sl.text.trim()) { block.notes.pop(); stats.notesDropped++; }
-      else last.text = sl.text;
-    }
+  if (block.notes.length === 1 && notesCost(block) > maxTokens) {
+    const sl = sliceForBudget(block.notes[0].replace(/ \.\.\.\(\+\d+ chars\)$/, ''), Math.max(0, (maxTokens - 40) * CHAR_TOKEN));
+    if (!sl.text || !sl.text.trim()) { block.notes.pop(); stats.notesDropped++; }
+    else block.notes[0] = sl.text;
   }
   if (!block.notes.length) {
-    headerOnlyFit(block, toks, null);
-    return blockCost(block) <= toks;
+    headerOnlyFit(block, maxTokens);
+    return blockCost(block) <= maxTokens;
   }
-  const spent = 16 + block.notes.reduce((a, n) => a + estTokens(n.text) + 14, 0);
+  let spent = notesCost(block);
   const keep = [];
-  let left = spent;
   for (const nb of block.neighbors) {
-    const c = estTokens(nb.label) + 4;
-    if (left + c <= toks) { keep.push(nb); left += c; }
+    const c = estTokens(nb) + 5;
+    if (spent + c <= maxTokens) { keep.push(nb); spent += c; }
   }
   block.neighbors = keep;
-  return spent <= toks;
+  return spent <= maxTokens;
 }
 
 function recallContext(hits, opts) {
@@ -285,8 +324,28 @@ function recallContext(hits, opts) {
   const out = [];
   const stats = { used: 0, notesDropped: 0, dupesDropped: 0, nodesDropped: 0 };
 
+  // Symbol hits (function/variable) ship their parent file right after them:
+  // a function block's neighbors are its *usages*, but the sibling symbols it
+  // lives next to are the context that makes the hit navigable. Parents are
+  // appended after the direct hits so they never displace a ranked hit.
+  const seenHit = new Set();
+  const enriched = [];
+  for (const hit of hits || []) {
+    const id = hit && hit.id;
+    if (!id || seenHit.has(id) || !s.nodes[id]) continue;
+    seenHit.add(id);
+    enriched.push(hit);
+    for (const e of store.edgesOf(id)) {
+      // defines edge: file -> symbol
+      if (e.type === 'defines' && e.target === id && !seenHit.has(e.source)) {
+        seenHit.add(e.source);
+        enriched.push({ id: e.source });
+      }
+    }
+  }
+
   if (budgetRaw == null) {
-    for (const hit of hits || []) {
+    for (const hit of enriched) {
       const node = s.nodes[hit && hit.id];
       if (node) out.push(fullNodeBlock(s, hit.id, node));
     }
@@ -294,70 +353,104 @@ function recallContext(hits, opts) {
   }
 
   const budget = Math.max(MIN_BUDGET, Math.min(MAX_BUDGET, budgetRaw));
+  // Ranking rows cost tokens too. On a tight budget, ship fewer ranked hits
+  // (parents first to go, they ride at the back) instead of promising a cap
+  // and then blowing it.
+  const rankCostOf = (list) => {
+    let c = 0;
+    for (const hit of list) {
+      if (!hit) continue;
+      const n = s.nodes[hit.id];
+      c += estTokens(hit.id) + estTokens(n ? n.label : '') + 18; // row keys + type/score
+    }
+    return c;
+  };
+  let ranked = enriched;
+  // Keep trimming until every remaining hit can fund a meaningful block
+  // (~70 tok: header + a few neighbor rows). Without this the ranking array
+  // alone could eat a tight budget and leave every block starved.
+  while (ranked.length > 1 && Math.floor((budget - rankCostOf(ranked)) / ranked.length) < 70) {
+    ranked = ranked.slice(0, -1);
+  }
   // Full-fat cost of the same hits (what a non-budgeted recall would ship) —
   // the denominator of the savings bar. Same estTokens basis as stats.used.
   let fullCost = 0;
-  for (const hit of hits || []) {
+  for (const hit of ranked) {
     const n = s.nodes[hit && hit.id];
     if (n) fullCost += estTokens(JSON.stringify(fullNodeBlock(s, hit.id, n)));
   }
+  // The ranking array rides above the blocks in the same response; count it
+  // or the ledger understates what actually shipped.
+  const rankCost = rankCostOf(ranked);
+  // Blocks must fit in the budget LEFT OVER after the ranking array. The
+  // floor is small (a header always fits): the old MIN_BUDGET floor here
+  // plus rankCost could push the reported total past the caller's cap.
+  const effBudget = Math.max(40, budget - rankCost);
   const seenWordSets = [];
   const seenLabels = new Set();
   let first = true;
 
-  for (const hit of hits || []) {
+  for (const hit of ranked) {
     const nid = hit && hit.id;
     const node = s.nodes[nid];
     if (!node) continue;
 
     const block = {
+      // Budget-mode compaction: header drops updatedAt, notes and neighbors
+      // are plain strings. Provenance/tags stay available via full mode.
       node: first
-        ? { id: node.id, type: node.type, label: node.label, meta: node.meta || {}, updatedAt: node.updatedAt }
-        : { id: node.id, type: node.type, label: node.label }, // meta stripped past rank 1
-      notes: notesForNode(s, nid).map((n) => {
-        const sl = sliceForBudget(n.text, NOTE_SOFT_CAP);
-        return { text: sl.text, tags: n.tags || [], model: n.model, createdAt: n.createdAt };
-      }),
-      neighbors: [...neighborIdList(nid)].filter((x) => s.nodes[x]).map((x) => ({ id: x, label: s.nodes[x].label })),
+        ? { id: node.id, type: node.type, label: node.label, meta: node.meta || {} }
+        : { id: node.id, type: node.type, label: node.label },
+      notes: notesForNode(s, nid).map((n) => sliceForBudget(n.text, NOTE_SOFT_CAP).text),
+      neighbors: budgetNeighbors(s, nid),
     };
 
     // payload-wide redundancy prune (MMR-lite)
     const kept = [];
     for (const n of block.notes) {
-      const ws = wordSet(n.text);
+      const ws = wordSet(n); // budget-mode notes are plain strings
       if (seenWordSets.some((w) => jaccard(w, ws) >= DEDUPE_JACCARD)) { stats.dupesDropped++; continue; }
       seenWordSets.push(ws);
       kept.push(n);
     }
     block.notes = kept;
 
-    const remaining = budget - stats.used;
+    const remaining = effBudget - stats.used;
+    // Fair-share allocation: rank-1 may use up to 2x its share, later blocks
+    // get remaining/blocksLeft. Without this, one note-heavy hub starves the
+    // tail and whole hits get dropped (nodesDropped) for zero context gain.
+    const softShare = Math.floor(effBudget / Math.max(1, ranked.length));
+    const allowance = first
+      ? Math.min(effBudget, softShare * 2)
+      : Math.max(0, Math.min(remaining, Math.ceil(remaining / Math.max(1, ranked.length - out.length))));
+    // Dedupe FIRST: what ships is the post-dedupe block, so fitting and the
+    // ledger must both see the final payload.
+    dedupeLabels(block, seenLabels);
     if (first) {
       // top hit keeps its freshest notes; over-budget notes get sliced off
-      while (block.notes.length > 1 && blockCost(block, seenLabels) > budget) {
+      while (block.notes.length > 1 && blockCost(block) > allowance) {
         block.notes.pop();
         stats.notesDropped++;
       }
-      if (block.notes.length === 1 && blockCost(block, seenLabels) > budget) {
+      if (block.notes.length === 1 && blockCost(block) > allowance) {
         const last = block.notes[0];
-        const sl = sliceForBudget(last.text.replace(/ \.\.\.\(\+\d+ chars\)$/, ''), Math.max(0, (budget - 40) * CHAR_TOKEN));
+        const sl = sliceForBudget(last.replace(/ \.\.\.\(\+\d+ chars\)$/, ''), Math.max(0, (allowance - 40) * CHAR_TOKEN));
         if (!sl.text) { block.notes.pop(); stats.notesDropped++; }
-        else last.text = sl.text;
+        else block.notes[0] = sl.text;
       }
-      if (!block.notes.length) { headerOnlyFit(block, remaining, seenLabels); }
-      dedupeLabels(block, seenLabels);
-      stats.used += blockCost(block, seenLabels);
+      if (!block.notes.length) { headerOnlyFit(block, allowance); }
+      // last resort on a tight cap: neighbors off, header alone
+      if (blockCost(block) > allowance) { block.neighbors = []; }
+      stats.used += blockCost(block);
       out.push(block);
-    } else if (blockCost(block, seenLabels) <= remaining) {
-      dedupeLabels(block, seenLabels);
-      stats.used += blockCost(block, seenLabels);
+    } else if (blockCost(block) <= allowance) {
+      stats.used += blockCost(block);
       out.push(block);
     } else {
       const before = block.notes.length;
-      const fit = fitBlock(block, remaining, stats);
+      const fit = fitBlock(block, allowance, stats);
       if (fit) {
-        dedupeLabels(block, seenLabels);
-        stats.used += blockCost(block, seenLabels);
+        stats.used += blockCost(block);
         stats.nodesDropped += 0;
         out.push(block);
       } else {
@@ -368,21 +461,25 @@ function recallContext(hits, opts) {
     first = false;
   }
   stats.full = fullCost;
+  stats.used += rankCost;
   stats.saved = Math.max(0, fullCost - stats.used);
   stats.savedPct = fullCost > 0 ? Math.round((stats.saved / fullCost) * 100) : 0;
   store.recordTokens(opts.session, stats.used, stats.saved);
-  return { nodes: out, tokens: stats };
+  // rankedHits = the hit list that actually got blocks (tight budgets trim
+  // lower hits so the ranking array + blocks stay inside the cap); callers
+  // must ship THIS as the ranking array or the payload outruns the ledger.
+  return { nodes: out, rankedHits: ranked, tokens: stats };
 }
 
 // When even the top note can't fit, the block degrades to header + neighbors
 // (labels are the cheapest meaning-per-token in the payload).
-function headerOnlyFit(block, remaining, seenLabels) {
+// Runs after dedupeLabels, so every label here is fresh and will ship.
+function headerOnlyFit(block, remaining) {
   block.notes = [];
   const keep = [];
   let spent = 16;
   for (const nb of block.neighbors) {
-    if (seenLabels && seenLabels.has(nb.label)) continue;
-    const c = estTokens(nb.label) + 4;
+    const c = estTokens(nb) + 2;
     if (spent + c <= remaining) { keep.push(nb); spent += c; }
   }
   block.neighbors = keep;
@@ -390,13 +487,62 @@ function headerOnlyFit(block, remaining, seenLabels) {
 
 // Mark labels already emitted; later blocks keep only fresh labels
 // (a label seen twice costs extra tokens for zero new context).
+// Neighbor rows may be objects ({label}) or compact strings ("label*w").
 function dedupeLabels(block, seenLabels) {
   if (!seenLabels) return;
   block.neighbors = block.neighbors.filter((nb) => {
-    if (seenLabels.has(nb.label)) return false;
-    seenLabels.add(nb.label);
+    const key = typeof nb === 'string' ? nb : nb && nb.label;
+    if (key == null) return true;
+    if (seenLabels.has(key)) return false;
+    seenLabels.add(key);
     return true;
   });
+}
+
+// Plain-language "what is this node holding" card: identity, what it stores
+// (a `desc` meta value wins verbatim), what branches out of it and how strong
+// those bonds are, plus its recorded provenance. UI-only payload — it rides
+// /api/node, never budgeted recall, so the token-savings math stays fixed.
+const TYPE_PURPOSE = {
+  project: 'core of a project galaxy — its branches point to the files and concepts it holds',
+  file: 'Holds a file: its saved context lives in the attached notes and meta',
+  function: 'Holds a function or class found by the codegraph importer, linked to its file and the files that use it',
+  variable: 'Holds a module-level variable or constant found by the codegraph importer, linked to its file and the files that use it',
+  concept: 'Holds an abstract idea used to tie related topics together',
+  person: 'Holds facts about a person',
+  decision: 'Holds a decision and the reasoning behind it',
+  session: 'Holds one agent or model session',
+  note: 'Holds a standalone note',
+};
+
+function describe(node, s) {
+  if (!node) return '';
+  const parts = [`${node.label} is a ${node.type} node. ${TYPE_PURPOSE[node.type] || 'A stored memory point.'}`];
+  const meta = node.meta && typeof node.meta === 'object' ? node.meta : {};
+  if (typeof meta.desc === 'string' && meta.desc.trim()) {
+    parts.push(`Purpose: ${meta.desc.trim()}`);
+  } else if (Object.keys(meta).length) {
+    parts.push(`Holds: ${Object.entries(meta).map(([k, v]) => `${k}=${v}`).join(', ')}`);
+  }
+  const nbIds = [];
+  for (const e of s.edges) {
+    if (e.source === node.id && s.nodes[e.target]) nbIds.push(e.target);
+    else if (e.target === node.id && s.nodes[e.source]) nbIds.push(e.source);
+  }
+  if (nbIds.length) {
+    const byType = {};
+    for (const x of nbIds) {
+      const t = (s.nodes[x] && s.nodes[x].type) || 'unknown';
+      byType[t] = (byType[t] || 0) + 1;
+    }
+    const top = Object.entries(byType).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([t, c]) => `${c} ${t}`).join(', ');
+    parts.push(`Branches: ${nbIds.length} connection${nbIds.length === 1 ? '' : 's'} (${top}) — distance on the map mirrors bond strength, so close stars are the strongest matches.`);
+  } else {
+    parts.push('No branches yet: an unattached star — add edges to place it in a galaxy.');
+  }
+  const nNotes = Object.values(s.notes).filter((n) => n.parent === node.id).length;
+  if (nNotes) parts.push(`Context bank: ${nNotes} attached note${nNotes === 1 ? '' : 's'} hold its detailed memory.`);
+  return parts.join(' ');
 }
 
 function stats() {
@@ -430,5 +576,5 @@ function makeBackupFile() {
   return { ok: true, file };
 }
 
-module.exports = { neighbors, search, recall, recallContext, stats, makeBackupFile };
+module.exports = { neighbors, search, recall, recallContext, describe, stats, makeBackupFile };
 

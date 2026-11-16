@@ -1,9 +1,17 @@
 # memHub
 
 Cross-model memory and knowledge-graph hub for AI coding agents. One shared brain
-for Claude Code, opencode, Codex, Antigravity, Cursor, or any MCP client - with a 3D
-interactive universe web UI - everything local. Core is dependency-free; the
-semantic layer adds one optional local embedding package. Apache-2.0.
+for Claude Code, Claude Desktop, opencode, Codex, Gemini CLI, Antigravity, Cursor,
+VS Code / Copilot, Copilot CLI, or any MCP client - with a 3D interactive universe
+web UI - everything local. Core is dependency-free; the semantic layer adds one
+optional local embedding package. Apache-2.0. v1.3.
+
+v1.3 adds a **code knowledge graph**: the importer walks your source trees and
+turns every function and module-level variable into a first-class node wired to
+its files (`defines` / `used-in`), so agents recall *symbols*, not just files.
+Budgeted recall ships ~1,000 tokens of context for a 24-48k token graph with
+**95% fact retention and 100% top-hit accuracy** (measured by
+`tools/eval-quality.js`, 10 golden queries, ground truth).
 
 ```
 AI models --(MCP stdio)-- mcp.js --.
@@ -25,8 +33,8 @@ Gives every Claude Code session the 10 memHub MCP tools, the shared-brain skill
 (`memhub-protocol`: recall before building, save decisions with origin), and the
 `/remember <text>` command.
 
-**Everything else - one installer** (Codex CLI, Cursor, opencode; also repairs Claude
-Code's native `claude mcp` wiring if the marketplace path is unavailable):
+**Everything else - one installer** (Codex CLI, Cursor, opencode, Gemini CLI,
+Antigravity IDE, Claude Desktop, VS Code / Copilot, Copilot CLI):
 
 ```powershell
 git clone https://github.com/DailyDoseOfStuff/memHub
@@ -34,9 +42,10 @@ cd memHub
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-Idempotent, PowerShell 5.1 compatible. Skippable per tool: `-SkipCodex`,
-`-SkipCursor`, `-SkipOpCode`, `-SkipClaude`. Full per-tool JSON snippets:
-[INTEGRATION.md](INTEGRATION.md).
+Idempotent, PowerShell 5.1 compatible, covers 9 harnesses. Skippable per tool:
+`-SkipCodex`, `-SkipCursor`, `-SkipOpCode`, `-SkipGemini`, `-SkipAntigravity`,
+`-SkipClaudeDesktop`, `-SkipVSCode`, `-SkipCopilot`, `-SkipClaude`. Full per-tool
+JSON snippets: [INTEGRATION.md](INTEGRATION.md).
 
 Then start the universe (server is optional; MCP tools work without it):
 
@@ -47,10 +56,10 @@ docker compose up -d --build    # or: npm start
 ## Quickstart
 
 ```powershell
-cd C:\Users\Allen\not-hentai\memHub
+cd .\memHub         # repo root (anywhere you cloned it)
 npm install        # once: local embedding model runtime (first run downloads ~23MB, then offline)
 npm start          # web UI + REST API on http://127.0.0.1:4777
-npm test           # 46-test e2e suite (own port + temp data dir, offline-safe)
+npm test           # e2e suite (own port + temp data dir, offline-safe)
 ```
 
 Open http://127.0.0.1:4777 - a 3D universe of everything your models remember.
@@ -87,10 +96,17 @@ Open http://127.0.0.1:4777 - same universe, now in its own container.
 
 Connect each tool to the same MCP server (they all read/write `server/data/store.json`):
 
-- **Claude Code**: `claude mcp add memHub -- node "C:\Users\Allen\not-hentai\memHub\server\src\mcp.js"`
-- **opencode**: `mcp` block in `~/.config/opencode/opencode.json` (already added - see below)
-- **Antigravity**: `mcpServers` in `~/.gemini/settings.json` (already added)
-- **Cursor**: `~/.cursor/mcp.json` (already added)
+- **Claude Code**: `claude mcp add memHub -- node "<repo>\server\src\mcp.js"` (or the plugin marketplace above)
+- **Claude Desktop**: `mcpServers` in `%APPDATA%\Claude\claude_desktop_config.json`
+- **opencode**: `mcp` block in `~/.config/opencode/opencode.json`
+- **Codex CLI**: `[mcp_servers.memhub]` in `~/.codex/config.toml`
+- **Gemini CLI**: `mcpServers` in `~/.gemini/settings.json`
+- **Antigravity IDE**: `mcpServers` in `~/.gemini/antigravity-ide/mcp_config.json`
+- **Cursor**: `~/.cursor/mcp.json`
+- **VS Code / Copilot**: `servers` in `%APPDATA%\Code\User\mcp.json`
+- **Copilot CLI**: `mcpServers` in `~/.copilot/config.json`
+
+`install.ps1` does all of the above in one run.
 
 Full details and JSON blocks: [INTEGRATION.md](INTEGRATION.md).
 
@@ -105,15 +121,59 @@ Antigravity:          same store, same graph, same notes
 You in the browser:   watch it all accumulate live
 ```
 
+## Code knowledge graph (your repositories, symbol-level)
+
+`tools/codegraph.js` scans a folder of projects and imports every top-level
+function/class and module-level variable as a `function:` / `variable:` node,
+wired to its files by `defines` and `used-in` edges. Agents then recall symbols
+directly - "which function upserts nodes" ranks the exact function first, and
+its parent file's block ships the sibling symbols next to it.
+
+```powershell
+node tools\codegraph.js C:\path\to\projects            # full scan, commits
+node tools\codegraph.js <root> --dry-run               # preview
+node tools\codegraph.js <root> --only myproject        # one project
+node tools\codegraph.js <root> --verify-only           # integrity check
+```
+
+- Node ids are path-scoped (`function:c:/.../store.js::upsertnode`) - no
+  cross-project name collisions. Idempotent: re-run updates in place.
+- Capped per project (350 files shallow-first, 25 symbols/file, 10 vars/file,
+  40 `used-in` edges) so huge trees stay fast; scale a repo down with
+  `--max-files` / `--max-symbols`.
+- The web UI gets a project filter (structural BFS over `contains`/`defines`/
+  `used-in` only) and distinct colors for the new node types.
+- Full run across a machine's projects: ~10k nodes / ~31k edges, `/api/graph`
+  ~16MB, layout in <200ms.
+
+## Recall quality (measured, not vibes)
+
+`tools/eval-quality.js` runs 10 golden queries with ground-truth facts against
+a live server and scores budgeted recall at budgets 1500 / 800 / 400, plus
+graph/layout performance:
+
+```
+budget=1500: fact-retention=95% topHit=100% blocks-shipped=100% ~1,000 tok  <80ms
+budget=800:  fact-retention=95% topHit=100% blocks-shipped=100%   ~810 tok
+budget=400:  fact-retention=90% topHit=100% blocks-shipped=90%    ~440 tok
+```
+
+Token economics per budgeted recall: the full-fat payload of the same hits on
+an imported graph costs 24-48k tokens; the budgeted payload ships ~1,000 -
+**96-98% saved**, with an honest ledger (`GET /api/tokens`) that counts the
+ranking array and final shipped blocks. Tight budgets keep the whole cap
+honest by trimming the hit list (`ranking` in the response reflects exactly
+what shipped) rather than silently overrunning.
+
 ## MCP tools (what models get)
 
 | Tool | Args | Purpose |
 |---|---|---|
-| `memHub_recall` | `query, limit?, budget?` | One-call context recall: matched nodes + their notes + neighbours. `budget` (tokens) caps the payload: rank-ordered fill, near-duplicate notes deduped, meta stripped, truncation marked `...(+N chars)` |
+| `memHub_recall` | `query, limit?, budget?, session?` | One-call context recall: matched nodes + their notes + neighbours. `budget` (tokens) caps the payload honestly: rank-ordered fair-share fill, near-duplicate notes deduped, compact `label*weight` neighbor rows, truncation marked `...(+N chars)`, and the hit list itself trimmed so ranking + blocks stay inside the cap. `session` groups the call in the token-savings ledger |
 | `memHub_save_note` | `text, parent?, tags?, model?, session?` | Store a memory/fact/decision |
 | `memHub_find_nodes` | `query, limit?` | Search the graph by label/notes |
 | `memHub_get_node` | `id` | Full node: edges, neighbors, notes |
-| `memHub_create_node` | `type, label, meta?` | project/file/concept/person/decision/session |
+| `memHub_create_node` | `type, label, meta?` | project/file/function/variable/concept/person/decision/session |
 | `memHub_link_nodes` | `source, target, type?, weight?` | Connect things (auto-creates missing nodes) |
 | `memHub_neighborhood` | `id, hops?` | BFS subgraph around a node |
 | `memHub_stats` | `{}` | Counts + most-connected nodes |
@@ -184,6 +244,9 @@ memHub/
   server/src/mcp.js      MCP stdio server (JSON-RPC 2.0)
   web/                   3D universe SPA (vanilla, no build; vendored 3D lib)
   client/                PowerShell CLI
+  tools/import.js        universal folder-tree importer (projects + files)
+  tools/codegraph.js     symbol-level code importer (functions/variables)
+  tools/eval-quality.js  golden-set recall quality + perf eval
   CONTRACT.md            exact data model + API spec
   INTEGRATION.md         per-tool MCP setup
 ```

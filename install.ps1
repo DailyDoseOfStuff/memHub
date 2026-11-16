@@ -4,13 +4,20 @@
 # Usage:
 #   .\install.ps1                       # auto-detect repo root, wire everything
 #   .\install.ps1 -RepoPath <path>      # explicit memHub checkout
-#   .\install.ps1 -SkipCodex            # tools: -SkipCodex, -SkipCursor, -SkipOpenCode, -SkipClaude
+#   .\install.ps1 -SkipCodex            # tools: -SkipCodex, -SkipCursor, -SkipOpenCode, -SkipClaude,
+#                                       #        -SkipGemini, -SkipAntigravity, -SkipClaudeDesktop,
+#                                       #        -SkipVSCode, -SkipCopilot
 param(
   [string]$RepoPath = "",
   [switch]$SkipClaude,
   [switch]$SkipCodex,
   [switch]$SkipCursor,
-  [switch]$SkipOpCode
+  [switch]$SkipOpCode,
+  [switch]$SkipGemini,
+  [switch]$SkipAntigravity,
+  [switch]$SkipClaudeDesktop,
+  [switch]$SkipVSCode,
+  [switch]$SkipCopilot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,7 +32,10 @@ if (-not (Test-Path $Mcp)) { throw "memHub checkout not found at $RepoPath (miss
 
 function JsonReplace($file, $script) {
   if (Test-Path $file) {
-    $json = Get-Content $file -Raw | ConvertFrom-Json
+    $raw = Get-Content $file -Raw
+    # strip UTF-8 BOM: PS 5.1 ConvertFrom-Json fails on it
+    if ($raw.Length -gt 0 -and [int][char]$raw[0] -eq 0xFEFF) { $raw = $raw.Substring(1) }
+    $json = $raw | ConvertFrom-Json
   } else {
     $json = [PSCustomObject]@{}
   }
@@ -94,6 +104,67 @@ if (-not $SkipOpCode) {
     if (-not $json.mcp.memhub.command) { $json.mcp.memhub | Add-Member -NotePropertyName command -NotePropertyValue ([PSCustomObject]@{}) }
     $json.mcp.memhub.command | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
     $json.mcp.memhub.command | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
+  }
+}
+
+# ---------- Gemini CLI (~/.gemini/settings.json) ----------
+if (-not $SkipGemini) {
+  $f = "$env:USERPROFILE\.gemini\settings.json"
+  Write-Host "=> Gemini CLI: $f"
+  JsonReplace $f { param($json)
+    if (-not $json.mcpServers) { $json | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([PSCustomObject]@{}) }
+    if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
+    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
+  }
+}
+
+# ---------- Antigravity IDE (~/.gemini/antigravity-ide/mcp_config.json) ----------
+if (-not $SkipAntigravity) {
+  $f = "$env:USERPROFILE\.gemini\antigravity-ide\mcp_config.json"
+  Write-Host "=> Antigravity IDE: $f"
+  JsonReplace $f { param($json)
+    if (-not $json.mcpServers) { $json | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([PSCustomObject]@{}) }
+    if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
+    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
+  }
+}
+
+# ---------- Claude Desktop (%APPDATA%\Claude\claude_desktop_config.json) ----------
+if (-not $SkipClaudeDesktop) {
+  $f = "$env:APPDATA\Claude\claude_desktop_config.json"
+  Write-Host "=> Claude Desktop: $f"
+  JsonReplace $f { param($json)
+    if (-not $json.mcpServers) { $json | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([PSCustomObject]@{}) }
+    if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
+    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
+  }
+}
+
+# ---------- VS Code / GitHub Copilot IDE (%APPDATA%\Code\User\mcp.json) ----------
+if (-not $SkipVSCode) {
+  $f = "$env:APPDATA\Code\User\mcp.json"
+  Write-Host "=> VS Code (Copilot): $f"
+  JsonReplace $f { param($json)
+    if (-not $json.servers) { $json | Add-Member -NotePropertyName servers -NotePropertyValue ([PSCustomObject]@{}) }
+    if (-not $json.servers.memhub) { $json.servers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
+    $json.servers.memhub | Add-Member -NotePropertyName transport -NotePropertyValue 'stdio' -Force
+    $json.servers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
+    $json.servers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
+  }
+}
+
+# ---------- GitHub Copilot CLI (~/.copilot/config.json) ----------
+if (-not $SkipCopilot) {
+  $f = "$env:USERPROFILE\.copilot\config.json"
+  Write-Host "=> Copilot CLI: $f"
+  JsonReplace $f { param($json)
+    if (-not $json.mcpServers) { $json | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([PSCustomObject]@{}) }
+    if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
+    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
   }
 }
 

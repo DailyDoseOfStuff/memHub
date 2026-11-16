@@ -674,7 +674,8 @@ async function main() {
     assert.equal(body.tokens.used <= 300, true, `reported used ${body.tokens.used} > budget 300: ` + JSON.stringify(body.tokens));
     const top = body.nodes.find((n) => n.node.id === 'concept:budget-cut-sentence');
     assert.equal(!!top, true, 'probe node missing from payload: ' + JSON.stringify(body.nodes.map((x) => x.node.id)));
-    assert.equal(top.notes.some((n) => /\.\.\.\(\+\d+ chars\)$/.test(n.text)), true, 'top note not truncated: ' + JSON.stringify(top.notes.map((n) => n.text).join('|')).slice(0, 200));
+    // budget-mode notes are plain strings (object shape is legacy/full mode only)
+    assert.equal(top.notes.some((n) => /\.\.\.\(\+\d+ chars\)$/.test(typeof n === 'string' ? n : (n && n.text) || '')), true, 'top note not truncated: ' + JSON.stringify(top.notes.map((n) => String(n).slice(0, 80))).slice(0, 200));
   });
 
   await t('recall budget: near-duplicate notes deduped payload-wide', async () => {

@@ -21,12 +21,16 @@
       <div id="search-results" class="dropdown hidden"></div>
     </div>
     <div id="type-filters" class="filters"></div>
+    <select id="project-filter" title="Filter the graph by project galaxy" autocomplete="off">
+      <option value="">All projects</option>
+    </select>
     <div id="token-bar" class="token-bar" title="Tokens saved vs full-fat context">
       <div id="token-bar-fill"></div>
       <span id="token-bar-label">&ndash;</span>
     </div>
     <div class="actions">
       <button id="add-node-btn" class="btn primary" title="Create node">+ Node</button>
+      <button id="dashboard-btn" class="btn" title="Token savings dashboard">Dashboard</button>
       <button id="backup-btn" class="btn" title="Write full backup to server/data/">Backup</button>
       <button id="stats-btn" class="btn" title="Graph statistics">Stats</button>
       <button id="log-btn" class="btn" title="Recent activity log">Log</button>
@@ -34,8 +38,17 @@
   </header>
 
   <main id="main">
+    <aside id="library">
+      <div id="library-head">
+        <span class="lib-title">Library</span>
+        <button id="library-collapse" class="btn subtle" title="Collapse library">&laquo;</button>
+      </div>
+      <input id="library-search" type="text" placeholder="Filter nodes... (label, stored, type)" autocomplete="off" spellcheck="false" />
+      <div id="library-body"></div>
+    </aside>
     <div id="graph-pane">
       <div id="graph-3d"></div>
+      <div id="starfield" aria-hidden="true"></div>
       <div id="graph-empty" class="empty hidden">Empty graph â€” connect your first model agent via MCP, or add a node.</div>
       <div id="recents" class="hidden"></div>
       <button id="sidebar-toggle" class="btn subtle" title="Pin panel open">&#9776;</button>
