@@ -14,6 +14,9 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'memhub-test-'));
 const STORE = path.join(DATA, 'store.json');
 const ENV = { ...process.env, MEMHUB_PORT: String(PORT), MEMHUB_DATA: DATA, MEMHUB_NO_EMBED: '1' };
+// point MCP children at THIS test server for ledger records; without this
+// they would POST to the default 4777 and pollute a production ledger
+ENV.MEMHUB_URL = `http://127.0.0.1:${PORT}`;
 const MB = JSON.parse(JSON.stringify(ENV));
 
 let server = null;
@@ -693,6 +696,35 @@ async function main() {
     const top = body.nodes.find((n) => n.node.id === 'concept:budget-dedupe');
     assert.equal(!!top, true, 'dedupe probe node missing');
     assert.equal(top.notes.length, 1, `near-dupes both survived: ${top.notes.length} notes`);
+  });
+
+  await t('recall ledger: agent rollup via ?agent param', async () => {
+    // two sessions, same agent label -> one agents[] bucket, session rows tagged
+    const a = await j('GET', '/api/recall?q=budget-dedupe&budget=1500&session=agent-test-1&agent=test-agent', null, 200);
+    assert.equal(a.json.tokens != null, true, 'tokens missing');
+    const b = await j('GET', '/api/recall?q=budget-dedupe&budget=1500&session=agent-test-2&agent=test-agent', null, 200);
+    assert.equal(b.json.tokens != null, true, 'tokens missing 2');
+    await wait(300);
+    const t2 = (await j('GET', '/api/tokens', null, 200)).json;
+    assert.equal(t2.agents != null && typeof t2.agents === 'object', true, 'agents rollup missing');
+    const ag = t2.agents['test-agent'];
+    assert.equal(ag != null, true, 'test-agent bucket missing: ' + JSON.stringify(Object.keys(t2.agents)));
+    assert.equal(ag.sessions >= 2, true, 'agent bucket should span >=2 sessions');
+    assert.equal(ag.saved > 0, true, 'agent bucket has no savings');
+    const s1 = t2.sessions['agent-test-1'];
+    assert.equal(s1 && s1.agent === 'test-agent', true, 'session row not tagged with agent: ' + JSON.stringify(s1));
+  });
+
+  await t('recall ledger: MCP records via hub (single writer)', async () => {
+    const msgs = await mcpProc([
+      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'memhub_recall', arguments: { query: 'budget-dedupe', budget: 900, session: 'mcp-ledger-test' } } },
+    ]);
+    assert.equal(msgs[0]._bad, undefined, JSON.stringify(msgs[0]).slice(0, 200));
+    assert.equal(msgs[0].result != null, true, 'no result');
+    await wait(300);
+    const t2 = (await j('GET', '/api/tokens', null, 200)).json;
+    const s = t2.sessions['mcp-ledger-test'];
+    assert.equal(s != null && s.used > 0, true, 'MCP budgeted recall did not record: ' + JSON.stringify(t2.sessions && t2.sessions['mcp-ledger-test']));
   });
 
   await t('recall without budget: legacy shape unchanged', async () => {

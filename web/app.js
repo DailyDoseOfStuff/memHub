@@ -490,8 +490,10 @@
     });
   }
 
-  // Token-savings dashboard: total ledger + per-session rollups, the numbers
-  // behind the topbar savings bar (GET /api/tokens, populated by budgeted recall).
+  // Token-savings dashboard: total ledger + per-agent + per-session rollups,
+  // the numbers behind the topbar savings bar (GET /api/tokens, populated by
+  // budgeted recall). Agents come from the MEMHUB_AGENT env stamped into each
+  // harness's MCP config (install.ps1) or an explicit `agent` recall arg.
   async function modalDashboard() {
     const t = await api('/api/tokens');
     const all = (t.all && typeof t.all === 'object') ? t.all : { calls: 0, used: 0, saved: 0 };
@@ -502,17 +504,49 @@
       ['tokens spent', fmtTok(all.used)],
       ['recall calls', String(all.calls)],
       ['saved', pct + '%'],
+      ['agents', String(Object.keys(t.agents || {}).length)],
+      ['sessions', String(Object.keys(t.sessions || {}).length)],
     ].map(([lbl, n]) => `<div class="stat-box"><div class="num">${esc(n)}</div><div class="lbl">${lbl}</div></div>`).join('');
-    const sessions = Object.entries(t.sessions || {})
-      .sort((a, b) => b[1].saved - a[1].saved || (a[0] < b[0] ? -1 : 1));
-    const rows = sessions
-      .map(([k, v]) => `<tr${k === sessionKey() ? ' class="clickable"' : ''}><td>${esc(k)}${k === sessionKey() ? ' (this tab)' : ''}</td><td>${v.calls}</td><td>${fmtTok(v.used)}</td><td>${fmtTok(v.saved)}</td><td>${relDate(v.lastAt)}</td></tr>`)
-      .join('') || '<tr><td colspan="5" style="color:var(--muted)">no budgeted recall calls yet</td></tr>';
+
+    const svbar = (used, saved) => {
+      const tot = used + saved;
+      const s = tot > 0 ? Math.round((saved / tot) * 100) : 0;
+      return `<div class="svbar" title="${s}% saved"><div class="saved" style="width:${s}%"></div><div class="spent" style="width:${100 - s}%"></div></div>`;
+    };
+    const fmtPct = (used, saved) => {
+      const tot = used + saved;
+      return tot > 0 ? Math.round((saved / tot) * 100) + '%' : '—';
+    };
+
+    // group sessions under their agent; agent totals get a saved/spent bar
+    const byAgent = t.agents && Object.keys(t.agents).length
+      ? Object.entries(t.agents)
+      : [['unlabeled', { calls: all.calls, used: all.used, saved: all.saved, sessions: Object.keys(t.sessions || {}).length }]];
+    byAgent.sort((a, b) => b[1].saved - a[1].saved || (a[0] < b[0] ? -1 : 1));
+    const sessionsByAgent = {};
+    for (const [id, v] of Object.entries(t.sessions || {})) {
+      const a = v.agent || 'unlabeled';
+      (sessionsByAgent[a] || (sessionsByAgent[a] = [])).push([id, v]);
+    }
+    const mine = sessionKey();
+    const groups = byAgent.map(([ag, a]) => {
+      const sess = (sessionsByAgent[ag] || []).sort((x, y) => y[1].saved - x[1].saved || (x[0] < y[0] ? -1 : 1));
+      const rows = sess
+        .map(([k, v]) => `<tr${k === mine ? ' class="clickable"' : ''}><td>${esc(k)}${k === mine ? ' (this tab)' : ''}</td><td class="num">${v.calls}</td><td class="num">${fmtTok(v.used)}</td><td class="num">${fmtTok(v.saved)}</td><td class="num">${fmtPct(v.used, v.saved)}</td><td>${relDate(v.lastAt)}</td></tr>`)
+        .join('') || '<tr><td colspan="6" style="color:var(--muted)">no calls recorded</td></tr>';
+      return `<div class="agent-group">
+        <div class="agent-head"><span class="agent-name">${esc(ag)}</span><span class="agent-tot">${a.sessions} session${a.sessions === 1 ? '' : 's'} · ${a.calls} calls · ${fmtTok(a.used)} spent · <b>${fmtTok(a.saved)} saved (${fmtPct(a.used, a.saved)})</b></span></div>
+        ${svbar(a.used, a.saved)}
+        <table class="data"><thead><tr><th>Session</th><th class="num">calls</th><th class="num">used</th><th class="num">saved</th><th class="num">saved %</th><th>last use</th></tr></thead><tbody>${rows}</tbody></table>
+      </div>`;
+    }).join('');
+
     openModal(`
       <h2>Token savings dashboard</h2>
       <div class="stats-grid">${boxes}</div>
-      <p style="font-size:12px;color:var(--muted);margin-bottom:12px">Every budgeted recall compares what the full-fat context would have cost vs what actually shipped. Estimates at ~4 chars/token.</p>
-      <table class="data"><thead><tr><th>Session</th><th>calls</th><th>used</th><th>saved</th><th>last use</th></tr></thead><tbody>${rows}</tbody></table>`);
+      ${svbar(all.used, all.saved)}
+      <p style="font-size:12px;color:var(--muted);margin:6px 0 12px">Every budgeted recall compares what the full-fat context would have cost vs what actually shipped. Estimates at ~4 chars/token. Agents come from each harness's <code>MEMHUB_AGENT</code> env (install.ps1) or an explicit <code>agent</code> recall arg; sessions without one group under <b>unlabeled</b>.</p>
+      ${groups}`);
   }
 
   async function modalStats() {

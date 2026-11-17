@@ -83,10 +83,39 @@ function ensureDefaults(s) {
 // payload would have cost vs what actually shipped. `session` groups the bar
 // per agent session (HTTP ?session= / MCP `session` arg); null rolls up under
 // the "default" session. Characters-based estimates, same CHAR_TOKEN as graph.
-function recordTokens(session, used, saved) {
+// Merge-on-record: if another process wrote store.json since our last save,
+// pull the fresh ledger off disk and merge it in before adding this record,
+// so concurrent agents' savings add up instead of clobbering each other.
+// Counters merge by max (records are additive; true same-session concurrency
+// may undercount, which beats losing entries entirely).
+function mergeForeignTokens() {
+  if (dirty) return;
+  let mtime = 0;
+  try { mtime = fs.statSync(STORE_FILE).mtimeMs; } catch { return; }
+  if (Math.abs(mtime - lastSavedMtime) < 1) return;
+  try {
+    const fresh = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
+    if (!fresh || !fresh.tokens) return;
+    const all = fresh.tokens.all || { calls: 0, used: 0, saved: 0 };
+    const cur = store.tokens.all;
+    if (all.calls > cur.calls) { cur.calls = all.calls; cur.used = all.used || 0; cur.saved = all.saved || 0; }
+    for (const [k, v] of Object.entries(fresh.tokens.sessions || {})) {
+      const m = store.tokens.sessions[k] || (store.tokens.sessions[k] = { calls: 0, used: 0, saved: 0, lastAt: null });
+      m.calls = Math.max(m.calls, v.calls || 0);
+      m.used = Math.max(m.used, v.used || 0);
+      m.saved = Math.max(m.saved, v.saved || 0);
+      if (!m.agent && v.agent) m.agent = v.agent;
+      if (v.lastAt && (!m.lastAt || v.lastAt > m.lastAt)) m.lastAt = v.lastAt;
+    }
+  } catch { /* unreadable foreign write; skip merge */ }
+}
+
+function recordTokens(session, used, saved, agent) {
   if (!Number.isFinite(used) || used < 0) used = 0;
   if (!Number.isFinite(saved) || saved < 0) saved = 0;
   const key = (typeof session === 'string' && session.trim()) ? session.trim().slice(0, 80) : 'default';
+  const ag = (typeof agent === 'string' && agent.trim()) ? agent.trim().slice(0, 40) : null;
+  mergeForeignTokens();
   ensureDefaults(store);
   store.tokens.all.calls += 1;
   store.tokens.all.used += used;
@@ -95,14 +124,30 @@ function recordTokens(session, used, saved) {
   sess.calls += 1;
   sess.used += used;
   sess.saved += saved;
+  // agent attribution: first non-empty label wins, later calls keep it
+  if (ag && !sess.agent) sess.agent = ag;
   sess.lastAt = nowIso();
+  // Race note: another process's write can clobber a pending record. The
+  // protection is mergeForeignTokens() above, not immediate saves — writing
+  // the full store per recall call cost ~1s latency. Debounce stays.
   schedDirtySave();
   return sess;
 }
 
 function tokenUsage() {
   ensureDefaults(store);
-  return store.tokens;
+  // per-agent rollup over the session buckets (sessions without an agent
+  // label - legacy or caller didn't say - land under "unlabeled")
+  const agents = {};
+  for (const [id, s] of Object.entries(store.tokens.sessions || {})) {
+    const a = (s && s.agent) || 'unlabeled';
+    const b = agents[a] || (agents[a] = { calls: 0, used: 0, saved: 0, sessions: 0 });
+    b.calls += s.calls || 0;
+    b.used += s.used || 0;
+    b.saved += s.saved || 0;
+    b.sessions += 1;
+  }
+  return { all: store.tokens.all, sessions: store.tokens.sessions, agents };
 }
 
 // --- multi-process coherence: HTTP server + MCP processes share one store.json.

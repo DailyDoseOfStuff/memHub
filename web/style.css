@@ -572,6 +572,17 @@ table.data td { padding: 5px 8px; border-bottom: 1px solid var(--border); word-b
 table.data tr.clickable { cursor: pointer; }
 table.data tr.clickable:hover { background: var(--accent-soft); }
 
+/* ---------- savings dash: agent groups + saved-vs-spent bars ---------- */
+.agent-group { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
+.agent-group .agent-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 6px; }
+.agent-group .agent-name { font-weight: 700; font-size: 13px; }
+.agent-group .agent-tot { font-size: 11px; color: var(--muted); margin-left: auto; white-space: nowrap; }
+.svbar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--border); margin: 4px 0 10px; }
+.svbar .saved { background: var(--accent); }
+.svbar .spent { background: #b3552e; }
+table.data td.num, table.data th.num { text-align: right; font-variant-numeric: tabular-nums; }
+table.data sub-sess, .agent-group table.data { margin-top: 4px; }
+
 .log-list { font-family: ui-monospace, Consolas, monospace; font-size: 11px; }
 .log-list .row { padding: 4px 0; border-bottom: 1px solid var(--border); display: flex; gap: 10px; }
 .log-list .ts { color: var(--muted); white-space: nowrap; }

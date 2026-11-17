@@ -464,7 +464,9 @@ function recallContext(hits, opts) {
   stats.used += rankCost;
   stats.saved = Math.max(0, fullCost - stats.used);
   stats.savedPct = fullCost > 0 ? Math.round((stats.saved / fullCost) * 100) : 0;
-  store.recordTokens(opts.session, stats.used, stats.saved);
+  if (opts.recordLedger !== false) store.recordTokens(opts.session, stats.used, stats.saved, opts.agent);
+  // (HTTP server path records internally; MCP passes recordLedger:false and
+  // POSTs the record to the server instead — one writer, no clobber races.)
   // rankedHits = the hit list that actually got blocks (tight budgets trim
   // lower hits so the ranking array + blocks stay inside the cap); callers
   // must ship THIS as the ranking array or the payload outruns the ledger.

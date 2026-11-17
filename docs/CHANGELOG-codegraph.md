@@ -143,6 +143,37 @@ Graceful degradation confirmed: payload gets leaner at low budgets, never gutted
   every budget: payload ≈ budget, hits trimmed visibly in `ranking`.
 - Backups: `backup-2026-11-16T07-05-33-916Z.json`.
 
+## Round 6 — Savings dashboard + single-writer ledger (2026-11-17)
+
+- **Savings dash in the graph UI** (Dashboard button): totals row (saved /
+  spent / calls / saved% / agents / sessions), saved-vs-spent stacked bar, and
+  per-agent groups — each agent's totals with its own bar plus its session
+  rows (calls, used, saved, saved %, last use). Current tab highlighted.
+- **Agent attribution**: `MEMHUB_AGENT` env stamped per harness by install.ps1
+  (cursor, gemini-cli, antigravity, claude-desktop, vscode, copilot-cli; the
+  claude/codex/opencode blocks keep their existing wiring), or an explicit
+  `agent` recall arg. Sessions without a label group under "unlabeled".
+  `/api/tokens` now returns an `agents` rollup over the session buckets.
+- **Race found and fixed**: with several processes writing store.json, ledger
+  records were lost — a process writing from a pre-flush snapshot clobbered
+  another's just-flushed record (observed: HTTP record vanished after an MCP
+  child wrote; retest with swapped timing lost the MCP record instead).
+  Two attempts, one lesson:
+  1. Immediate save on record: fixed nothing (the other process still wrote
+     from a stale snapshot) and cost ~1s recall latency (16MB store write per
+     call) — reverted.
+  2. **Single writer**: new `POST /api/tokens/record`; MCP processes POST the
+     ledger record to the hub when it's reachable (500ms timeout, direct
+     store write as fallback), so only the HTTP server mutates the ledger.
+     `recallContext({recordLedger:false})` lets MCP skip the internal record.
+     3/3 overlapping HTTP+MCP races verified clean; latency back to 50-100ms.
+- Kept `mergeForeignTokens` in store.js as belt-and-braces for direct writers.
+- e2e: 56/56 (new: agent rollup via `?agent`, MCP→hub ledger record).
+  Test env now pins `MEMHUB_URL` to the test server so e2e never pollutes a
+  production ledger.
+- Quality eval unchanged after all changes: PASS, 95/95/90% retention,
+  100% top hits, latency 51-62ms.
+
 ## Key files
 
 - `server/src/graph.js` — search scoring, recall merge, budget recall engine (`budgetNeighbors`, `blockCost`, `fitBlock`, `dedupeLabels`, fair-share allocation, parent-file enrichment).

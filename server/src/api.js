@@ -157,7 +157,16 @@ async function handle(req, res, url) {
     // ---- token savings ledger (bar in the UI; per-session rollups) ----
     if (method === 'GET' && path === '/api/tokens') {
       const t = store.tokenUsage();
-      return respond(res, 200, { all: t.all, sessions: t.sessions });
+      return respond(res, 200, { all: t.all, sessions: t.sessions, agents: t.agents });
+    }
+
+    // Ledger record endpoint: MCP processes POST here when the server is up
+    // so the HTTP server is the single ledger writer (no multi-process
+    // store.json clobber races). Falls back to direct store writes when the
+    // server is down.
+    if (method === 'POST' && path === '/api/tokens/record') {
+      const sess = store.recordTokens(body.session, Number(body.used), Number(body.saved), body.agent);
+      return respond(res, 200, { ok: true, session: sess });
     }
 
     // ---- deterministic 3D layout (positions + union graph) ----
@@ -304,7 +313,8 @@ async function handle(req, res, url) {
       if (Number.isFinite(budgetParam) && budgetParam > 0) {
         const ranked = await graph.recall(q, limit, embedModule.embed);
         const session = url.searchParams.get('session');
-        const ctx = graph.recallContext(ranked.results, { budget: budgetParam, session });
+        const agent = url.searchParams.get('agent');
+        const ctx = graph.recallContext(ranked.results, { budget: budgetParam, session, agent });
         // ctx.rankedHits is the trimmed list that got blocks — ship it so the
         // ranking array matches the payload and stays inside the budget.
         return respond(res, 200, { mode: ranked.mode, ranking: ctx.rankedHits, nodes: ctx.nodes, tokens: ctx.tokens });

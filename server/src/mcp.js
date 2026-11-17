@@ -17,6 +17,7 @@ const TOOLS = [
         limit: { type: 'number', description: 'Max nodes returned (default 5, max 20).' },
         budget: { type: 'number', description: 'Optional approximate token cap for the returned context (200-100000). Rank-ordered fill: top hit kept whole, near-duplicate notes deduped, meta stripped, word-boundary truncation with char markers. Use to keep the reply inside a small context allowance.' },
         session: { type: 'string', description: 'Optional session id so the token-savings bar (GET /api/tokens, web UI) groups this call under your session.' },
+        agent: { type: 'string', description: 'Optional agent label (e.g. "claude-code") for the savings dashboard; defaults to the MEMHUB_AGENT env var stamped by install.ps1.' },
       },
       required: ['query'],
     },
@@ -155,11 +156,44 @@ function getNode(id) {
 // get longer, or filter by tag before recalling.
 const RECALL_NOTE_CAP = 4000;
 
+// Single-writer ledger: when the web server is up, POST the record there
+// instead of mutating store.json from this process — concurrent writers were
+// clobbering each other's savings records (last-writer-wins on the file).
+// Falls back to the direct store write when the server is unreachable.
+const HUB = process.env.MEMHUB_URL || 'http://127.0.0.1:4777';
+async function recordLedgerRemote(session, used, saved, agent) {
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 500);
+    const r = await fetch(`${HUB}/api/tokens/record`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session, used, saved, agent }),
+      signal: ctl.signal,
+    });
+    clearTimeout(timer);
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
 function recall(args) {
   const budget = args.budget != null && Number(args.budget) > 0 ? Math.floor(Number(args.budget)) : null;
   const session = typeof args.session === 'string' && args.session.trim() ? args.session.trim() : 'mcp';
-  return recallOrder(args).then((hits) => {
-    if (budget) return graph.recallContext(hits, { budget, session });
+  // agent label for the savings ledger: explicit arg wins, then the
+  // MEMHUB_AGENT env (install.ps1 stamps it per harness config).
+  const agent = (typeof args.agent === 'string' && args.agent.trim()) || process.env.MEMHUB_AGENT || '';
+  return recallOrder(args).then(async (hits) => {
+    if (budget) {
+      const ctx = graph.recallContext(hits, { budget, session, agent, recordLedger: false });
+      // ledger record goes through the hub when it's up; direct write otherwise
+      const rec = ctx.tokens || {};
+      if (!await recordLedgerRemote(session, rec.used || 0, rec.saved || 0, agent)) {
+        store.recordTokens(session, rec.used || 0, rec.saved || 0, agent);
+      }
+      return ctx;
+    }
     // legacy fat payload (full schema contract; RECALL_NOTE_CAP applied)
     const s = store.getStore();
     return hits.map((hit) => {

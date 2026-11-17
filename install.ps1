@@ -89,6 +89,7 @@ if (-not $SkipCursor) {
     if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
     $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
     $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'cursor' }) -Force
   }
 }
 
@@ -116,6 +117,7 @@ if (-not $SkipGemini) {
     if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
     $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
     $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'gemini-cli' }) -Force
   }
 }
 
@@ -128,6 +130,7 @@ if (-not $SkipAntigravity) {
     if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
     $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
     $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'antigravity' }) -Force
   }
 }
 
@@ -140,6 +143,7 @@ if (-not $SkipClaudeDesktop) {
     if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
     $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
     $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'claude-desktop' }) -Force
   }
 }
 
@@ -153,6 +157,7 @@ if (-not $SkipVSCode) {
     $json.servers.memhub | Add-Member -NotePropertyName transport -NotePropertyValue 'stdio' -Force
     $json.servers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
     $json.servers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
+    $json.servers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'vscode' }) -Force
   }
 }
 
@@ -165,6 +170,7 @@ if (-not $SkipCopilot) {
     if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
     $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
     $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'copilot-cli' }) -Force
   }
 }
 
