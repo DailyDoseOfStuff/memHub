@@ -570,7 +570,8 @@ function stats() {
 }
 
 function makeBackupFile() {
-  const dir = path.join(__dirname, '..', 'data');
+  const { DATA_DIR } = require('./paths');
+  const dir = DATA_DIR;
   fs.mkdirSync(dir, { recursive: true });
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
   const file = path.join(dir, `backup-${ts}.json`);

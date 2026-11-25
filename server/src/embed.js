@@ -10,10 +10,11 @@
 
 const fs = require('fs');
 const path = require('path');
+const { DATA_DIR } = require('./paths');
 
 const EMBED_DIM = 384;
 const EMBED_MODEL = 'Xenova/all-MiniLM-L6-v2';
-const EMBED_CACHE = path.join(process.env.MEMHUB_DATA || path.join(__dirname, '..', 'data'), 'llm-cache');
+const EMBED_CACHE = path.join(DATA_DIR, 'llm-cache');
 
 // Disabled mode skips the model entirely (tests, offline servers).
 const DISABLED = process.env.MEMHUB_NO_EMBED === '1';

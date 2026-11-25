@@ -1,5 +1,8 @@
 'use strict';
 
+const engine = require('./engine');
+if (engine.delegate('mcp')) return;
+
 const store = require('./store');
 const graph = require('./graph');
 
@@ -17,7 +20,7 @@ const TOOLS = [
         limit: { type: 'number', description: 'Max nodes returned (default 5, max 20).' },
         budget: { type: 'number', description: 'Optional approximate token cap for the returned context (200-100000). Rank-ordered fill: top hit kept whole, near-duplicate notes deduped, meta stripped, word-boundary truncation with char markers. Use to keep the reply inside a small context allowance.' },
         session: { type: 'string', description: 'Optional session id so the token-savings bar (GET /api/tokens, web UI) groups this call under your session.' },
-        agent: { type: 'string', description: 'Optional agent label (e.g. "claude-code") for the savings dashboard; defaults to the MEMHUB_AGENT env var stamped by install.ps1.' },
+        agent: { type: 'string', description: 'Optional agent label (e.g. "claude-code") for the savings dashboard; defaults to the MEMHUB_AGENT env var stamped by install.ps1 or `memhub setup`.' },
       },
       required: ['query'],
     },
@@ -117,7 +120,7 @@ const TOOLS = [
   },
   {
     name: 'memhub_backup',
-    description: 'Write full backup JSON to server/data/.',
+    description: 'Write full backup JSON into the memHub data dir.',
     inputSchema: { type: 'object', properties: {}, required: [] },
   },
 ];
@@ -303,7 +306,7 @@ async function handleRequest(body) {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'memhub', version: '1.3.0' },
+          serverInfo: { name: 'memhub', version: require('../../package.json').version },
         },
       });
     }

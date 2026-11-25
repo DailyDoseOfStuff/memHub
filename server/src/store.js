@@ -1,8 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-
-const DATA_DIR = process.env.MEMHUB_DATA || path.join(__dirname, '..', 'data');
+const { DATA_DIR } = require('./paths');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
 const TMP_FILE = STORE_FILE + '.tmp';
 const SAVE_DELAY = 250;
@@ -171,6 +170,7 @@ function watchExternal() {
         ensureDefaults(loaded);
         invalidateEdges();
         store = loaded;
+        bumpGraphRev(); // foreign write may have changed the graph payload
         dbg(`watcher: reloaded (notes=${Object.keys(store.notes).length}, nodes=${Object.keys(store.nodes).length})`);
       }
     } catch {
@@ -273,6 +273,15 @@ function closeForExit() {
   if (watcher && watcher.unref) watcher.unref();
   flushIfDirty();
 }
+// Graph revision counter: bumped by every mutation that changes what /api/graph
+// returns (nodes/edges/notes, or a foreign store reload). The web UI polls with
+// ?rev= and gets a tiny {unchanged} reply instead of re-downloading 16MB every
+// 5 seconds — full-graph polls were starving click-driven fetches (sidebar,
+// modals) queued on the same HTTP connection, making the UI feel dead.
+let graphRevCounter = 0;
+function bumpGraphRev() { graphRevCounter += 1; bumpLayoutDirty(); } // graph changes move the layout hash too
+function graphRev() { return graphRevCounter; }
+
 function upsertNode(type, label, meta) {
   if (!NODE_TYPES.has(type)) throw { code: 400, error: `unknown type: ${type}` };
   const hasMeta = !!meta && typeof meta === 'object' && Object.keys(meta).length > 0;
@@ -282,6 +291,7 @@ function upsertNode(type, label, meta) {
     existing.label = label;
     if (hasMeta) existing.meta = meta;
     existing.updatedAt = nowIso();
+    bumpGraphRev();
     schedDirtySave();
     refreshEmbedding(id); // label/meta may have changed the embed text
     return existing;
@@ -296,6 +306,7 @@ function upsertNode(type, label, meta) {
   };
   store.nodes[id] = node;
   appendLog('node.create', id);
+  bumpGraphRev();
   schedDirtySave();
   refreshEmbedding(id);
   return node;
@@ -304,6 +315,7 @@ function upsertNode(type, label, meta) {
 function deleteNode(id) {
   if (!store.nodes[id]) return false;
   delete store.nodes[id];
+  bumpGraphRev();
   invalidateEdges();
   store.edges = store.edges.filter((e) => e.source !== id && e.target !== id);
   for (const note of Object.values(store.notes)) {
@@ -325,6 +337,7 @@ function upsertEdge(source, target, type, weight) {
   if (existing) {
     existing.type = type || 'related';
     if (weight != null) existing.weight = weight;
+    bumpGraphRev();
     schedDirtySave();
     return existing;
   }
@@ -339,6 +352,7 @@ function upsertEdge(source, target, type, weight) {
   };
   store.edges.push(edge);
   appendLog('edge.create', `${source} -> ${target}`);
+  bumpGraphRev();
   schedDirtySave();
   return edge;
 }
@@ -367,6 +381,7 @@ function deleteEdge(id) {
   if (i === -1) return false;
   invalidateEdges();
   store.edges.splice(i, 1);
+  bumpGraphRev();
   schedDirtySave();
   return true;
 }
@@ -388,6 +403,7 @@ function addNote(data) {
   };
   store.notes[id] = note;
   appendLog('note.create', `${note.id} (${note.model})`);
+  bumpGraphRev();
   schedDirtySave();
   // Note text feeds the parent node's embedding; keep it current.
   if (note.parent) refreshEmbedding(note.parent);
@@ -400,6 +416,7 @@ function deleteNote(id) {
   const parent = note.parent;
   delete store.notes[id];
   appendLog('note.delete', id);
+  bumpGraphRev();
   schedDirtySave();
   if (parent) refreshEmbedding(parent); // note text left the parent's embed text
   return true;
@@ -529,6 +546,7 @@ function refreshEmbedding(id) {
       return null;
     }
     c.embedding = { model: embedEngine.model, dim: v.length, v, at: Date.now(), hash, stale: false };
+    bumpLayoutDirty(); // vectors feed the layout hash
     schedDirtySave();
     return c.embedding;
   }).catch(() => {
@@ -543,13 +561,25 @@ function refreshEmbedding(id) {
 // --- deterministic 3D layout (see server/src/layout.js) ---------------------
 // Cached in store.json under `layout`; recomputed only when the layout-hash
 // (node ids + vector hashes + union graph) changes. Sync for small graphs,
-// background for large ones so the request loop never stalls.
+// worker thread for large ones so the request loop never stalls (setImmediate
+// still runs the compute on the main thread — that froze the whole UI).
 const layout = require('./layout');
+const { Worker } = require('worker_threads');
 let layoutInflight = false;
 
+// Cheap-hash cache: layoutReady() used to rebuild the link map + hash on every
+// /api/layout call (seconds of main-thread work per request). A dirty flag set
+// by graph/vector mutations lets clean calls answer from the cached hash.
+let layoutDirty = true;
+let layoutEpoch = 0;
+function bumpLayoutDirty() { layoutDirty = true; layoutEpoch += 1; }
+
 function layoutReady(storeObj) {
-  if (layoutInflight) return null;
   const s = storeObj || store;
+  if (!layoutDirty && s.layout && s.layout.hash && s.layout.positions && s.layout.links) {
+    return { hash: s.layout.hash, positions: s.layout.positions, links: s.layout.links, status: 'ready' };
+  }
+  if (layoutInflight) return null;
   const vec = {};
   for (const id of Object.keys(s.nodes).sort()) {
     const e = s.nodes[id].embedding;
@@ -559,6 +589,7 @@ function layoutReady(storeObj) {
   const links = layout.buildLinks(s.nodes, vec, s.edges);
   const hash = layout.layoutHashStore(vec, links, Object.keys(types).length ? types : undefined);
   if (s.layout && s.layout.hash === hash) {
+    layoutDirty = false;
     return { hash, positions: s.layout.positions, links: s.layout.links, status: 'ready' };
   }
   return { targetHash: hash };
@@ -566,25 +597,60 @@ function layoutReady(storeObj) {
 
 function ensureLayout() {
   const s = store;
-  const ready = layoutReady(s);
-  if (!ready || ready.status === 'ready') return ready; // up to date (or inflight)
-  const { targetHash } = ready;
+  // cheap cache hit: nothing changed since the last compute
+  if (!layoutDirty && s.layout && s.layout.hash && s.layout.positions && s.layout.links) {
+    return { hash: s.layout.hash, positions: s.layout.positions, links: s.layout.links, status: 'ready' };
+  }
+  if (layoutInflight) return { status: 'computing' };
   const n = Object.keys(s.nodes).length;
   if (n > 400) {
-    // Background: /api/layout still answers with the previous map + status
-    // stale; the next poll (embeddings/UI poll every 5s) picks up the result.
-    if (layoutInflight) return ready;
+    // Worker thread: mutual-KNN + hash + relaxation over ~10k nodes blocks the
+    // event loop for seconds — every UI request queued behind it (frozen
+    // views). Everything heavy runs in layout-worker.js; the main thread only
+    // copies inputs. /api/layout answers with the previous map meanwhile; the
+    // UI poll (30s) picks up the result when it lands.
     layoutInflight = true;
-    setImmediate(() => {
-      try {
-        computeAndStoreLayout(s, targetHash);
-      } finally {
-        layoutInflight = false;
-      }
+    const epoch = layoutEpoch;
+    const vec = {};
+    for (const id of Object.keys(s.nodes).sort()) {
+      const e = s.nodes[id].embedding;
+      if (e && Array.isArray(e.v) && e.v.length) vec[id] = { hash: e.hash, v: e.v };
+    }
+    const types = nodeTypesOf(s);
+    let worker;
+    try {
+      worker = new Worker(path.join(__dirname, 'layout-worker.js'), {
+        workerData: { nodes: s.nodes, vec, edges: s.edges, types },
+      });
+    } catch (err) {
+      layoutInflight = false;
+      dbg('layout worker spawn failed: ' + (err && err.message));
+      const ready = layoutReady(s);
+      return computeAndStoreLayout(s, ready.targetHash || (s.layout && s.layout.hash)); // main-thread fallback
+    }
+    worker.on('message', (m) => {
+      layoutInflight = false;
+      worker.terminate();
+      if (m.error) { dbg('layout worker error: ' + m.error); return; }
+      s.layout.hash = m.hash;
+      s.layout.positions = m.positions;
+      s.layout.links = m.links;
+      schedDirtySave();
+      appendLog('layout', { nodes: Object.keys(m.positions).length, links: m.links.length });
+      // the worker computed from a snapshot; only trust it if nothing changed
+      // while it ran (dirty bumps re-bumped the epoch → next poll recomputes)
+      if (epoch === layoutEpoch) layoutDirty = false;
+      dbg(`layout worker: stored hash=${m.hash.slice(0, 10)} (epoch ${epoch}/${layoutEpoch})`);
     });
-    return ready;
+    worker.on('error', (err) => {
+      layoutInflight = false;
+      dbg('layout worker failed: ' + (err && err.message));
+    });
+    return { status: 'computing' };
   }
-  return computeAndStoreLayout(s, targetHash);
+  const ready = layoutReady(s);
+  if (!ready || ready.status === 'ready') return ready; // up to date (or inflight)
+  return computeAndStoreLayout(s, ready.targetHash);
 }
 
 // Sorted, JSON-stable type map: galaxy clustering depends on it, so it must be
@@ -612,6 +678,7 @@ function computeAndStoreLayout(s, expectedHash) {
   s.layout.hash = hash;
   s.layout.positions = positions;
   s.layout.links = links;
+  layoutDirty = false;
   schedDirtySave();
   appendLog('layout', { nodes: ids.length, links: links.length });
   return { hash, positions, links, status: 'ready' };
@@ -660,6 +727,7 @@ module.exports = {
   setEmbedEngine,
   load,
   getStore,
+  graphRev,
   recordTokens,
   tokenUsage,
   saveDebounced,

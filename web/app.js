@@ -35,9 +35,27 @@
   let recents = [];
   try { recents = JSON.parse(localStorage.getItem('memhub-recents') || '[]'); if (!Array.isArray(recents)) recents = []; } catch { recents = []; }
 
+  /* ---------- graph selection (isolated project graphs + cumulative view) ----------
+     Every /api/... request carries ?graph=<selected key>. "*" is the cumulative
+     read-only graph; writes stay disabled while it is selected. */
+  const GRAPH_LS_KEY = 'memhub.graph';
+  const CUMULATIVE_KEY = '*';
+  let selectedGraph = '';
+  let graphReadOnly = false;
+  let graphsMeta = null; // last GET /api/graphs payload
+  try { selectedGraph = localStorage.getItem(GRAPH_LS_KEY) || ''; } catch { selectedGraph = ''; }
+
+  // Append the selected graph to an API path, respecting an existing query
+  // string. /api/graphs is graph-agnostic, so it never gets the param.
+  function apiUrl(path) {
+    if (!selectedGraph) return path; // bootstrap: graph list not loaded yet
+    if (path === '/api/graphs' || path.indexOf('/api/graphs?') === 0) return path;
+    return path + (path.indexOf('?') >= 0 ? '&' : '?') + 'graph=' + encodeURIComponent(selectedGraph);
+  }
+
   /* ---------- fetch + toast ---------- */
   async function api(path, opts) {
-    const res = await fetch(path, opts);
+    const res = await fetch(apiUrl(path), opts);
     let body = {};
     try { body = await res.json(); } catch { body = {}; }
     if (!res.ok) {
@@ -67,18 +85,148 @@
     });
   }
 
+  /* ---------- graph selector ---------- */
+  function cumulativeInfo() {
+    if (graphsMeta && graphsMeta.cumulative && graphsMeta.cumulative.key) return graphsMeta.cumulative;
+    return { key: CUMULATIVE_KEY, name: 'All projects', nodes: 0, edges: 0, notes: 0 };
+  }
+
+  function persistGraph() {
+    try {
+      if (selectedGraph) localStorage.setItem(GRAPH_LS_KEY, selectedGraph);
+      else localStorage.removeItem(GRAPH_LS_KEY);
+    } catch {}
+  }
+
+  async function loadGraphs() {
+    let body = null;
+    try {
+      // Raw fetch: this endpoint is graph-agnostic, and a failure (older
+      // backend) must fall back quietly instead of raising an error toast.
+      const res = await fetch(apiUrl('/api/graphs'));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      body = await res.json();
+    } catch {
+      body = null;
+    }
+    graphsMeta = body && Array.isArray(body.graphs) ? body : null;
+    if (!graphsMeta) {
+      // Older backend without /api/graphs: single default graph, no param.
+      selectedGraph = '';
+      graphReadOnly = false;
+      if (forceGraph) forceGraph.setGraph('');
+      renderGraphSelect();
+      syncReadOnly();
+      return;
+    }
+    const list = graphsMeta.graphs.filter((g) => g && g.key);
+    const cum = cumulativeInfo();
+    const valid = new Set(list.map((g) => g.key).concat([cum.key]));
+    let pick = selectedGraph;
+    if (!pick || !valid.has(pick)) {
+      const def = list.find((g) => g.isDefault) || list[0];
+      pick = def ? def.key : cum.key;
+    }
+    selectedGraph = pick;
+    graphReadOnly = selectedGraph === CUMULATIVE_KEY;
+    if (forceGraph) forceGraph.setGraph(selectedGraph);
+    persistGraph();
+    renderGraphSelect();
+    syncReadOnly();
+  }
+
+  function renderGraphSelect() {
+    const sel = $('graph-select');
+    if (!sel) return;
+    if (!graphsMeta) {
+      sel.innerHTML = '<option value="">Default graph</option>';
+      sel.value = '';
+      sel.disabled = true;
+      return;
+    }
+    const opt = (g) =>
+      `<option value="${esc(g.key)}">${esc(g.name || g.key)} (${Number(g.nodes) || 0} nodes / ${Number(g.edges) || 0} edges)</option>`;
+    sel.disabled = false;
+    sel.innerHTML = graphsMeta.graphs.filter((g) => g && g.key).map(opt).join('') + opt(cumulativeInfo());
+    sel.value = selectedGraph;
+  }
+
+  function syncReadOnly() {
+    const badge = $('readonly-badge');
+    if (badge) badge.classList.toggle('hidden', !graphReadOnly);
+    const add = $('add-node-btn');
+    if (add) {
+      add.disabled = graphReadOnly;
+      add.title = graphReadOnly ? 'All projects is read-only' : 'Create node';
+    }
+    const backup = $('backup-btn');
+    if (backup) {
+      backup.disabled = graphReadOnly;
+      backup.title = graphReadOnly ? 'All projects is read-only' : 'Write full backup to server/data/';
+    }
+  }
+
+  // Drop every per-graph cache/state so the next fetch starts clean.
+  function resetViewState() {
+    graphRev = null;
+    lastLayoutHash = undefined;
+    lastMembershipKey = '';
+    window.__memhubMembers = null;
+    projectFilterId = '';
+    const pf = $('project-filter');
+    if (pf) { pf.innerHTML = '<option value="">All projects</option>'; pf.value = ''; }
+    selectedNodeId = null;
+    closeModal();
+    $('search-results').classList.add('hidden');
+    $('graph-empty').classList.add('hidden');
+    graphData = { nodes: [], edges: [] };
+    if (forceGraph) { forceGraph.setGraph(selectedGraph); forceGraph.reset(); }
+    renderLibrary();
+    renderSidebar();
+    if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+  }
+
+  async function switchGraph(key) {
+    if (!key || key === selectedGraph) return;
+    selectedGraph = key;
+    graphReadOnly = key === CUMULATIVE_KEY;
+    persistGraph();
+    renderGraphSelect();
+    syncReadOnly();
+    resetViewState();
+    await Promise.all([loadLayout(), loadGraph(true)]).catch(() => {});
+    pollTokens();
+    renderRecents();
+  }
+
   /* ---------- graph ---------- */
-  let lastGraphJson = '';
+  let graphRev = null; // server graph revision we last received (?rev= poll)
   async function loadGraph(quiet) {
-    const res = await fetch('/api/graph');
+    // ?rev= short-circuit: server replies {unchanged} (tiny) unless the graph
+    // actually changed — the 5s poll used to re-download 16MB and starve
+    // click-driven fetches (sidebar, modals) on the same connection.
+    // Don't short-circuit while we have nothing on screen: an empty graphData
+    // holding a rev would poll as {unchanged} forever (blank view, no retry).
+    const reqGraph = selectedGraph;
+    const canRev = graphRev != null && graphData.nodes.length > 0;
+    const res = await fetch(apiUrl('/api/graph' + (canRev ? '?rev=' + graphRev : '')));
     if (!res.ok) {
       if (!quiet) toast(`Error: HTTP ${res.status}`, true);
       throw new Error(`HTTP ${res.status}`);
     }
     const text = await res.text();
-    if (text === lastGraphJson) return;
-    lastGraphJson = text;
-    graphData = JSON.parse(text);
+    if (reqGraph !== selectedGraph) return; // switched graphs while in flight
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (err) {
+      graphRev = null; // truncated/garbled payload: force a full refetch next poll
+      throw err;
+    }
+    if (data.unchanged) return;
+    if (reqGraph !== selectedGraph) return;
+    graphRev = data.rev;
+    graphData = data;
     $('graph-empty').classList.toggle('hidden', graphData.nodes.length > 0);
     forceGraph.setData(graphData);
     renderProjectFilter();
@@ -95,11 +243,13 @@
 
   async function loadLayout() {
     try {
-      const res = await fetch('/api/layout');
+      const reqGraph = selectedGraph;
+      const res = await fetch(apiUrl('/api/layout'));
       if (!res.ok) return;
       const data = await res.json();
+      if (reqGraph !== selectedGraph) return; // graph switched mid-flight
       const hash = data.hash || null;
-      if (hash === lastLayoutHash) return;
+      if (hash === lastLayoutHash) return; // same map: keep the browser's positions
       lastLayoutHash = hash;
       if (data.status === 'ready') forceGraph.setServerLayout(data);
     } catch {}
@@ -151,6 +301,7 @@
   }
 
   async function selectNode(id) {
+    const reqGraph = selectedGraph;
     selectedNodeId = id;
     if (id) pushRecent(id);
     renderLibrary(); // keep the library column's active row in sync
@@ -158,10 +309,10 @@
     if (id) {
       try {
         const detail = await api(`/api/node/${encodeURIComponent(id)}`);
-        if (selectedNodeId !== id) return; // a later selection won the race
+        if (selectedNodeId !== id || reqGraph !== selectedGraph) return; // a later selection or graph switch won the race
         renderSidebar(detail);
       } catch {
-        if (selectedNodeId !== id) return;
+        if (selectedNodeId !== id || reqGraph !== selectedGraph) return;
         selectedNodeId = null;
         renderSidebar();
       }
@@ -342,7 +493,7 @@
             <span>${esc(n.model)}</span>
             ${(n.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join('')}
             <span>${relDate(n.createdAt)}</span>
-            <button class="note-del" data-note="${esc(n.id)}">delete</button>
+            ${graphReadOnly ? '' : `<button class="note-del" data-note="${esc(n.id)}">delete</button>`}
           </div>
         </div>`)
       .join('') || '<p style="color:var(--muted);font-size:12px">No notes attached.</p>';
@@ -372,22 +523,25 @@
         <h3>Notes (${(notes || []).length})</h3>
         <div class="notes">${noteRows}</div>
         <div class="note-form">
-          <textarea id="note-text" placeholder="Attach a note to this node..."></textarea>
-          <input id="note-tags" placeholder="tags, comma, separated" />
-          <input id="note-model" placeholder="your model / agent name" value="${esc(savedModel)}" />
-          <button class="btn primary" id="add-note-btn" style="width:100%">Save note</button>
+          ${graphReadOnly ? '<div class="readonly-note">All projects is read-only. Switch to a project graph to add notes.</div>' : ''}
+          <textarea id="note-text" placeholder="Attach a note to this node..."${graphReadOnly ? ' disabled' : ''}></textarea>
+          <input id="note-tags" placeholder="tags, comma, separated"${graphReadOnly ? ' disabled' : ''} />
+          <input id="note-model" placeholder="your model / agent name" value="${esc(savedModel)}"${graphReadOnly ? ' disabled' : ''} />
+          <button class="btn primary" id="add-note-btn" style="width:100%"${graphReadOnly ? ' disabled' : ''}>Save note</button>
         </div>
       </section>
-      <section><button class="btn danger" id="del-node-btn" style="width:100%">Delete node</button></section>`;
+      <section><button class="btn danger" id="del-node-btn" style="width:100%"${graphReadOnly ? ' disabled' : ''}>Delete node</button></section>`;
 
     body.querySelectorAll('.nb-list .row').forEach((r) => bindRow(r, () => selectNode(r.dataset.id)));
     body.querySelectorAll('.note-del').forEach((b) =>
       b.addEventListener('click', async () => {
+        if (graphReadOnly) return toast('All projects is read-only', true);
         await api(`/api/notes/${encodeURIComponent(b.dataset.note)}`, { method: 'DELETE' });
         toast('Note deleted');
         selectNode(selectedNodeId);
       }));
     $('add-note-btn').addEventListener('click', async () => {
+      if (graphReadOnly) return toast('All projects is read-only', true);
       const text = $('note-text').value.trim();
       if (!text) return toast('Note text is empty', true);
       const model = $('note-model').value.trim() || 'unknown';
@@ -406,6 +560,7 @@
       selectNode(selectedNodeId);
     });
     $('del-node-btn').addEventListener('click', async () => {
+      if (graphReadOnly) return toast('All projects is read-only', true);
       if (!confirm(`Delete node "${node.label}" and its ${edges.length} connections? Notes are kept.`)) return;
       await api(`/api/node/${encodeURIComponent(selectedNodeId)}`, { method: 'DELETE' });
       toast('Node deleted');
@@ -423,10 +578,12 @@
   function onSearchInput() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(async () => {
+      const reqGraph = selectedGraph;
       const q = $('search-input').value.trim();
       const box = $('search-results');
       if (q.length < 2) { box.classList.add('hidden'); return; }
       const { results } = await api(`/api/search?q=${encodeURIComponent(q)}&limit=10`);
+      if (reqGraph !== selectedGraph) return; // graph switched while searching
       box.innerHTML = results.length
         ? results.map((r) => `<div class="row" data-id="${esc(r.id)}"><span>${esc(r.label)}</span><span style="font-size:10px;color:var(--muted)">${esc(r.type)}</span><span class="score">${r.score}</span></div>`).join('')
         : '<div class="row" style="color:var(--muted)">No matches</div>';
@@ -459,6 +616,7 @@
   }
 
   function modalAddNode() {
+    if (graphReadOnly) return toast('All projects is read-only', true);
     const m = openModal(`
       <h2>Create node</h2>
       <div class="field"><label>Type</label>
@@ -605,6 +763,7 @@
     $('add-node-btn').addEventListener('click', modalAddNode);
     $('dashboard-btn').addEventListener('click', modalDashboard);
     $('modal-overlay').addEventListener('click', (e) => { if (e.target === $('modal-overlay')) closeModal(); });
+    $('graph-select').addEventListener('change', (e) => { switchGraph(e.target.value); });
     $('library-search').addEventListener('input', (e) => {
       libQuery = e.target.value.trim();
       renderLibrary();
@@ -622,6 +781,7 @@
     $('stats-btn').addEventListener('click', modalStats);
     $('log-btn').addEventListener('click', modalLog);
     $('backup-btn').addEventListener('click', async () => {
+      if (graphReadOnly) return toast('All projects is read-only', true);
       const r = await api('/api/backup', { method: 'POST' });
       toast(`Backup written: ${r.file}`);
     });
@@ -645,18 +805,37 @@
       }
     });
 
-    pollHealth();
-    setInterval(pollHealth, 15000);
-    loadLayout();
-    setInterval(loadLayout, 30000); // ready layout replaces the random seed; hash change = fresh map
-    loadGraph().then(() => {
-      renderRecents(); // label the persisted ids now that graphData is loaded
-      const hid = location.hash.slice(1);
-      if (hid) selectNode(decodeURIComponent(hid));
+    // Graph list loads first: every later /api call carries ?graph=<selected>.
+    loadGraphs().then(() => {
+      pollHealth();
+      setInterval(pollHealth, 15000);
+      loadLayout();
+      // ready layout replaces the random seed; hash change = fresh map
+      setInterval(() => { if (!document.hidden) loadLayout(); }, 30000);
+      loadGraph().then(() => {
+        renderRecents(); // label the persisted ids now that graphData is loaded
+        const hid = location.hash.slice(1);
+        if (hid) selectNode(decodeURIComponent(hid));
+      }).catch(() => {
+        // initial load failed (truncated stream, server restarting): retry soon
+        // instead of leaving a blank graph forever
+        setTimeout(() => loadGraph(true).catch(() => {}), 2000);
+      });
+      // token-savings bar: server ledger populated by budgeted recall calls
+      pollTokens();
+      setInterval(() => { if (!document.hidden) pollTokens(); }, 5000);
     });
-    // token-savings bar: server ledger populated by budgeted recall calls
-    pollTokens();
-    setInterval(pollTokens, 5000);
+
+    document.addEventListener('visibilitychange', () => {
+      // Background tabs do no polling or render work; refresh once when back.
+      if (document.hidden) return;
+      pollHealth();
+      pollTokens();
+      loadLayout();
+      if (forceGraph) forceGraph.resume();
+      loadGraph(true).catch(() => {});
+    });
+
     setInterval(async () => {
       if (document.hidden) return;
       try {
@@ -668,7 +847,7 @@
         if (sidebar.contains(document.activeElement)) return; // any input focused: don't wipe typing
         const ta = $('note-text');
         if (ta && ta.value.trim()) return;                    // typed but blurred: same
-        const res = await fetch(`/api/node/${encodeURIComponent(id)}`);
+        const res = await fetch(apiUrl(`/api/node/${encodeURIComponent(id)}`));
         if (!res.ok) return;
         const detail = await res.json();
         if (selectedNodeId !== id) return;
@@ -678,8 +857,9 @@
   }
 
   async function pollHealth() {
+    if (document.hidden) return;
     try {
-      await fetch('/api/health');
+      await fetch(apiUrl('/api/health'));
       $('conn-dot').className = 'dot on';
       $('conn-dot').title = 'connected';
     } catch {
@@ -711,8 +891,9 @@
   }
 
   async function pollTokens() {
+    if (document.hidden) return;
     try {
-      const r = await fetch('/api/tokens');
+      const r = await fetch(apiUrl('/api/tokens'));
       if (!r.ok) return;
       const t = await r.json();
       const key = sessionKey();

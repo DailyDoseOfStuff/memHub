@@ -16,6 +16,12 @@
       <span>memHub</span>
       <span id="conn-dot" class="dot off" title="checking..."></span>
     </div>
+    <div class="graph-picker">
+      <select id="graph-select" title="Switch between isolated project graphs" autocomplete="off">
+        <option value="">Loading graphs...</option>
+      </select>
+      <span id="readonly-badge" class="badge hidden" title="All projects is a cumulative, read-only view">read-only</span>
+    </div>
     <div class="search-wrap" id="search-wrap">
       <input id="search-input" type="text" placeholder="Search nodes... ( / )" autocomplete="off" spellcheck="false" />
       <div id="search-results" class="dropdown hidden"></div>

@@ -6,6 +6,14 @@ const embedModule = require('./embed');
 
 const BODY_LIMIT = 2 * 1024 * 1024;
 
+// /api/graph response cache: the serialized payload is rebuilt only when the
+// store's graph revision changes (see store.graphRev). The ?rev= comparison is
+// per-request: it must NOT be server-global — one client's ?rev= would poison
+// another client's no-rev initial load with {unchanged} (blank UI, and the
+// client never learns a rev, so it can never recover).
+let graphCacheJson = null;
+let cachedRev = -1;
+
 function respond(res, code, obj) {
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -116,14 +124,36 @@ async function handle(req, res, url) {
     }
 
     // ---- full graph ----
+    // Serialized once per graph revision and cached; clients poll with ?rev=
+    // and get a tiny {unchanged} reply when nothing changed. The old behavior
+    // (full 16MB rebuild+ship on every 5s poll) starved click-driven fetches
+    // queued on the same keep-alive connection — the UI felt dead.
     if (method === 'GET' && path === '/api/graph') {
       const s = store.getStore();
-      return respond(res, 200, {
-        nodes: Object.values(s.nodes).map(publicNode),
-        edges: s.edges,
-        notes: Object.values(s.notes),
-        embedRev: embedRev(s),
+      const rev = store.graphRev();
+      const qrev = url.searchParams.get('rev');
+      const clientRev = qrev != null && qrev !== '' && Number.isFinite(Number(qrev)) ? Number(qrev) : null;
+      if (clientRev === rev && graphCacheJson) {
+        return respond(res, 200, { unchanged: true, rev });
+      }
+      if (cachedRev !== rev || !graphCacheJson) {
+        graphCacheJson = JSON.stringify({
+          nodes: Object.values(s.nodes).map(publicNode),
+          edges: s.edges,
+          notes: Object.values(s.notes),
+          embedRev: embedRev(s),
+          rev,
+        });
+        cachedRev = rev;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type',
+        'Cache-Control': 'no-cache',
       });
+      return res.end(graphCacheJson);
     }
 
     // ---- cached vectors (fetched separately from the graph) ----

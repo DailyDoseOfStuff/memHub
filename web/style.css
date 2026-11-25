@@ -54,6 +54,35 @@ input, textarea, select { font: inherit; color: inherit; }
 .dot.on { background: #e8eaed; box-shadow: 0 0 6px #ffffff88; }
 .dot.off { background: var(--danger); }
 
+/* ---------- graph selector (isolated project graphs + cumulative view) ---------- */
+.graph-picker { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+#graph-select {
+  max-width: 240px;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--text);
+  outline: none;
+  cursor: pointer;
+}
+#graph-select:hover { border-color: var(--accent); }
+#graph-select:focus { border-color: var(--accent); box-shadow: 0 0 10px rgba(99, 102, 241, 0.25); }
+#graph-select option { background: var(--panel2); color: var(--text); }
+.badge {
+  padding: 2px 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: var(--panel2);
+  white-space: nowrap;
+}
+
 .search-wrap { position: relative; width: 340px; flex-shrink: 0; }
 #search-input {
   width: 100%;
@@ -167,6 +196,22 @@ input, textarea, select { font: inherit; color: inherit; }
 .btn.danger { color: var(--danger); border-color: var(--danger); }
 .btn.subtle { border-color: transparent; background: transparent; color: var(--muted); }
 .btn.subtle:hover { color: var(--text); }
+.btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  border-color: var(--border);
+  background: rgba(26, 26, 46, 0.4);
+  box-shadow: none;
+}
+.btn:disabled:hover { border-color: var(--border); background: rgba(26, 26, 46, 0.4); box-shadow: none; }
+.readonly-note {
+  padding: 7px 9px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
 
 /* ---------- layout ---------- */
 #main { display: flex; height: calc(100% - 52px); position: relative; }

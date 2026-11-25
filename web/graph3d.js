@@ -132,10 +132,17 @@
       this._clickTimer = null; this._lastClickId = null;
       this.visibleTypes = null; this.focusedIds = null; this.selectedId = null;
       this._container = container;
+      this._graphKey = '';
+      this._builtKey = null;      // key of the last real kg.graphData() rebuild
+      this._paused = false;       // animation loop paused while idle/hidden
+      this._idleTimer = null;
+      this._engineIdle = true;    // true once the simulation has cooled down
 
       this.kg = new root.ForceGraph3D(container);
       // transparent canvas: the nebula/starfield depth lives in CSS behind it
       this.kg.backgroundColor('rgba(0,0,0,0)').showNavInfo(false)
+        .cooldownTicks(180)       // initial settle only; lowered to 40 when idle
+        .cooldownTime(8000)
         .nodeRelSize(4.4)
         .nodeVal((n) => (n._proj ? 9 : 2.2 + Math.sqrt(n._deg || 0) * 1.1)) // project cores are the big stars
         .nodeColor((n) => n._color || '#8b929d')
@@ -173,7 +180,11 @@
           this._applyVisibility();
           if (this.handlers.onSelect) this.handlers.onSelect(null);
         })
-        .onEngineStop(() => { if (this._pending && this._seek(this._pending)) this._pending = null; });
+        .onEngineStop(() => {
+          this._engineIdle = true;
+          if (this._pending && this._seek(this._pending)) this._pending = null;
+          this._idleSoon(600);
+        });
 
       container.style.cursor = 'grab';
       // ambient drift until the user grabs the scene; slower than hand orbit
@@ -185,13 +196,81 @@
           ctl.addEventListener('start', () => { ctl.autoRotate = false; });
         }
       } catch {}
-      this._resize = () => this.kg.width(container.clientWidth || 1).height(container.clientHeight || 1);
+      this._resize = () => {
+        this.kg.width(container.clientWidth || 1).height(container.clientHeight || 1);
+        if (this._paused) this._wake(700); // repaint after a resize while idle-paused
+      };
       this._resize();
       this._sv = null; // server layout: { hash, positions, links }
       if (typeof root.ResizeObserver !== 'undefined') {
         this._observer = new root.ResizeObserver(this._resize);
         this._observer.observe(container);
       }
+      // any user grab wakes the paused render loop; hidden tabs stop it entirely
+      this._pointerDown = false;
+      const wake = () => this.resume();
+      const endPointer = () => {
+        if (!this._pointerDown) return;
+        this._pointerDown = false;
+        this._idleSoon(1200);
+      };
+      container.addEventListener('pointerdown', () => { this._pointerDown = true; wake(); }, { passive: true });
+      container.addEventListener('pointermove', () => {
+        if (this._paused) { wake(); this._idleSoon(1200); } // hover/tooltips need a live loop
+      }, { passive: true });
+      container.addEventListener('touchstart', wake, { passive: true });
+      container.addEventListener('wheel', () => { wake(); this._idleSoon(1500); }, { passive: true });
+      if (root.addEventListener) {
+        root.addEventListener('pointerup', endPointer, { passive: true });
+        root.addEventListener('pointercancel', endPointer, { passive: true });
+      }
+      this._onVisibility = () => {
+        if (root.document && root.document.hidden) this._pauseNow();
+        else { this.resume(); if (this._engineIdle) this._idleSoon(1200); }
+      };
+      if (root.document && typeof root.document.addEventListener === 'function') {
+        root.document.addEventListener('visibilitychange', this._onVisibility);
+      }
+    }
+
+    // Resume the animation loop (paused when idle or while the tab is hidden).
+    resume() {
+      if (!this._paused) return;
+      this._paused = false;
+      try { this.kg.resumeAnimation(); } catch {}
+    }
+
+    _pauseNow() {
+      if (this._paused) return;
+      this._paused = true;
+      try { this.kg.pauseAnimation(); } catch {}
+    }
+
+    // After the initial cooldown only a short settle is allowed; then the
+    // render loop stops. Drag/select/filter wake it up again.
+    _idleSoon(delay) {
+      if (this._idleTimer) clearTimeout(this._idleTimer);
+      this._idleTimer = setTimeout(() => {
+        this._idleTimer = null;
+        if (this._pointerDown) { this._idleSoon(1200); return; } // drag in progress
+        if (this._pending) { this._idleSoon(1200); return; }     // camera seek retrying
+        if (!this._engineIdle) return; // engine still settling: let it finish
+        try { this.kg.cooldownTicks(40); } catch {}
+        this._pauseNow();
+      }, delay || 600);
+    }
+
+    _wake(delay) {
+      this.resume();
+      this._idleSoon(delay || 1200);
+    }
+
+    // The graph key every API call must carry (embeddings live per graph).
+    setGraph(key) {
+      const next = key || '';
+      if (next === this._graphKey) return;
+      this._graphKey = next;
+      this._rev = undefined; this._vec = {}; this._cache = null; this._builtKey = null;
     }
 
     setData(graphData) {
@@ -199,11 +278,13 @@
       // a snapshot swap invalidates a pending deferred click on a vanished node
       if (this._clickTimer) { clearTimeout(this._clickTimer); this._clickTimer = null; }
       this._lastClickId = null;
+      this.resume(); // a data swap needs a live render loop; idle pause resumes after the engine stops
       const rev = this._full.embedRev || 0;
       if (rev !== this._rev) {
         if (rev) {
           const req = ++this._req;
-          root.fetch('/api/embeddings').then((r) => (r.ok ? r.json() : null)).then((body) => {
+          const url = '/api/embeddings' + (this._graphKey ? '?graph=' + encodeURIComponent(this._graphKey) : '');
+          root.fetch(url).then((r) => (r.ok ? r.json() : null)).then((body) => {
             if (!body || req !== this._req || (this._full.embedRev || 0) !== rev) return;
             this._rev = rev; // only a successful fetch advances the rev; failures retry next poll
             this._vec = body.vectors || {}; this._cache = null; this._render();
@@ -217,20 +298,44 @@
       this.visibleTypes = types;
       this.allowedIds = allowedIds || null; // optional project-galaxy filter (Set of node ids)
       this._applyVisibility(); // visibility only: no reheat, no graphData rebuild
+      this._wake(900);         // paint the visibility change even if idle-paused
     }
 
     // Server-computed deterministic layout (GET /api/layout): seeds browser
     // coords for fresh nodes and replaces the client kNN pass when fresh.
     setServerLayout(data) {
       if (!data) return;
+      // Same map hash: reuse the positions already in the simulation.
+      if (this._sv && this._sv.hash && data.hash && this._sv.hash === data.hash) return;
       this._sv = data;
       this._cache = null;
+      this._builtKey = null;
+      this.resume();
       this._render();
+    }
+
+    // Clear everything tied to the previous graph (selection -> different store).
+    reset() {
+      if (this._clickTimer) { clearTimeout(this._clickTimer); this._clickTimer = null; }
+      if (this._timer) { clearTimeout(this._timer); this._timer = null; }
+      if (this._idleTimer) { clearTimeout(this._idleTimer); this._idleTimer = null; }
+      this._req++;
+      this._full = { nodes: [], edges: [] };
+      this._nodesById = new Map();
+      this._vec = {}; this._rev = undefined;
+      this._cache = null; this._pending = null; this._tries = 0;
+      this._sv = null; this._builtKey = null;
+      this.focusedIds = null; this.selectedId = null; this.allowedIds = null;
+      this._lastClickId = null;
+      try { this.kg.graphData({ nodes: [], links: [] }); } catch {}
+      this._engineIdle = true;
+      this.resume();
     }
 
     select(id) {
       this.selectedId = id || null;
       if (!id) return;
+      this._wake(1500);
       if (this._seek(id)) { this._pending = null; return; }
       this._retry(id); // coords may not exist until the layout settles
     }
@@ -238,6 +343,7 @@
     focusNeighborhood(subgraph, centerId) {
       this.focusedIds = subgraph && Array.isArray(subgraph.nodes) ? new Set(subgraph.nodes.map((n) => idOf(n))) : null;
       this._applyVisibility();
+      this._wake(1500);
       this.select(centerId);
     }
 
@@ -247,6 +353,23 @@
       const ids = nodesIn.map((n) => n.id).sort(), eids = edgesIn.map((e) => e.id).sort();
       const nodeSet = new Set(ids);
       const key = `${this._rev || 0}|${ids.join(',')}|${eids.join(',')}`;
+      if (this._cache && this._cache.key === key && this._builtKey === key) {
+        // Notes-only (or meta-only) snapshot refresh: the topology is identical,
+        // so keep positions and the live simulation. Never reheat for a note.
+        let metaChanged = false;
+        for (const src of nodesIn) {
+          const n = this._nodesById.get(src.id);
+          if (!n) continue;
+          if (n.label !== src.label || n.meta !== src.meta) {
+            n.label = src.label;
+            n.meta = src.meta;
+            metaChanged = true;
+          }
+        }
+        if (metaChanged) this.kg.refresh();
+        this._idleSoon(metaChanged ? 900 : 600);
+        return;
+      }
       if (!this._cache || this._cache.key !== key) {
         const seen = new Set(), links = [];
         const nodeSetLinks = new Set(ids); // same as nodeSet
@@ -310,6 +433,8 @@
       });
       this._nodesById = new Map(nodes.map((n) => [n.id, n]));
       const links = cache.links.map((l) => ({ source: l.source, target: l.target, sim: l.sim, real: l.real, val: l.val }));
+      this._builtKey = key;
+      this._engineIdle = false; // a new graphData reheats the simulation
       this.kg.graphData({ nodes, links }); // fresh link objects: d3 mutates source/target to refs
       this.kg.refresh(); // re-evaluate accessors after data/filter changes
       this._applyVisibility();

@@ -1,0 +1,22 @@
+[
+  { "id": 1, "category": "locate", "q": "where is auth token refresh implemented" },
+  { "id": 2, "category": "architecture", "q": "which file defines graph layout" },
+  { "id": 3, "category": "decision", "q": "decision about sqlite vs json" },
+  { "id": 4, "category": "architecture", "q": "how does hybrid recall combine token and semantic search" },
+  { "id": 5, "category": "bug", "q": "bug in refreshAccessToken rotates refresh token twice" },
+  { "id": 6, "category": "bug", "q": "rate limit middleware returns 429 too early" },
+  { "id": 7, "category": "debug", "q": "webhook retry backoff capped at five attempts" },
+  { "id": 8, "category": "debug", "q": "cache invalidation misses nested keys" },
+  { "id": 9, "category": "review", "q": "review note about atomic json store writes" },
+  { "id": 10, "category": "locate", "q": "where are database migrations applied" },
+  { "id": 11, "category": "feature", "q": "feature flag for incremental layout computation" },
+  { "id": 12, "category": "locate", "q": "startSpan telemetry trace propagation" },
+  { "id": 13, "category": "bug", "q": "ledger entry double posted on retry" },
+  { "id": 14, "category": "decision", "q": "api decision pagination cursor versus offset" },
+  { "id": 15, "category": "review", "q": "session store cookie rotation security review" },
+  { "id": 16, "category": "architecture", "q": "search ranking exact label outranks embedding" },
+  { "id": 17, "category": "performance", "q": "performance regression in force layout worker" },
+  { "id": 18, "category": "testing", "q": "unit test coverage for token refresh expiry" },
+  { "id": 19, "category": "architecture", "q": "how are notes attached to file nodes" },
+  { "id": 20, "category": "locate", "q": "where is the token savings ledger recorded" }
+]

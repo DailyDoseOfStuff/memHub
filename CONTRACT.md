@@ -4,7 +4,9 @@ A local web app + API that lets ANY AI model (Claude Code, opencode, Antigravity
 
 ## Architecture
 
-- **server/** - Node.js. Core is dependency-free built-ins (http, fs, crypto); the optional embedding layer uses `@xenova/transformers` (MiniLM-L6-v2, local, offline after first download). Node >= 22.12 (or 24) required.
+- **server/** - Node.js reference implementation. Core is dependency-free built-ins (http, fs, crypto); the optional embedding layer uses `@xenova/transformers` (MiniLM-L6-v2, local, offline after first download). Node >= 22.12 (or 24) required.
+  - `server/src/engine.js` - optional handoff: `memhub serve|mcp` execs `rust/target/release/memhubd` when present. `MEMHUB_ENGINE=node` forces JS; `MEMHUB_BIN` points elsewhere.
+- **rust/** - Rust engine (`memhub` lib + `memhubd` bin) implementing the same REST/MCP/ layout contracts with per-graph stores, bincode caches, parallel layout and gzip. Build with `cargo build --release --manifest-path rust/Cargo.toml`; tests live in `rust/tests/`.
   - `server/src/index.js` - HTTP server, port **4777**, binds 127.0.0.1. Entry point. Imports all route modules.
   - `server/src/store.js` - data layer. All reads/writes go through it. Persists to `server/data/store.json` (atomic write: temp file + rename). Debounced (250ms). Data model:
     ```js
@@ -33,6 +35,32 @@ A local web app + API that lets ANY AI model (Claude Code, opencode, Antigravity
 - **client/** - CLI wrapper. `client/memHub.ps1` (PowerShell 5.1 compatible) and `client/README.md`.
 - **INTEGRATION.md** - how to wire MCP into Claude Code / opencode / Antigravity / Cursor / Codex (JSON snippets edited per-user later).
 - Root: `memHub/package.json` with `"start": "node server/src/index.js"`, `"mcp": "node server/src/mcp.js"`.
+
+## Multi-graph isolation (v2.0)
+
+Both engines implement the same rules; the Rust engine is the primary path when
+its release binary exists.
+
+- **Storage.** Rust: `<data>/graphs/<key>/store.json` (durable JSON) and
+  `store.bin` (fast bincode cache, rewritten after JSON). Registry:
+  `<data>/graphs.json`. On first run a legacy `<data>/store.json` is copied to
+  `graphs/default/store.json`. JS keeps the single `store.json`.
+- **Keys** are lowercase `[a-z0-9_-]`, max 64 chars. `default` is the explicit
+  `MEMHUB_GRAPH`, else the nearest `.git`/`.memhub` project for `memhub mcp`
+  (`<slug>-<sha1:6>`), else `default` for HTTP.
+- **Cumulative graph `*`.** Merges every registered graph at read time:
+  nodes/notes union, edges deduped by id, layout computed over the union.
+  Writes (node/edge/note/session mutation) return HTTP 400 or a tool error.
+  Budgeted recall on `*` records its token ledger into the default graph.
+- **Scope selection.** `?graph=<key>` on any `/api/...` request, or the
+  `X-MemHub-Graph` header. MCP tools accept an optional `graph` argument.
+- `GET /api/graphs` -> `{ default, graphs: [ {key, name, root, createdAt,
+  updatedAt, nodes, notes, cumulative} ] }`. `memhub_graphs` returns the same
+  discovery payload over MCP.
+- **Layout parity.** The Rust port matches `server/src/layout.js` byte for byte
+  on hash inputs, link order and coordinates. Large recomputes run off-thread
+  (parallel repulsion preserves per-node summation order) and `/api/layout`
+  serves the previous map with `status: "stale"` until the new one lands.
 
 ## API contract (exact paths & payloads -å¬ç€ agents: DO NOT DEVIATE)
 
@@ -67,17 +95,22 @@ External consumers (do NOT remove endpoints these use):
 
 MCP protocol: JSON-RPC 2.0 over stdio, newline-delimited JSON. Respond to `initialize` with `protocolVersion: "2024-11-05"`, `capabilities: { tools: {} }`. Respond to `tools/list`, `tools/call` (params `{name, arguments}` â†’ `{ content: [{type:"text", text:"<json-stringified>"}] }`). Respond with JSON-RPC error `-32601` for unknown method, `-32700` for parse errors, `-32600` for non-object request bodies. Tool errors return a normal result with `isError: true`. Notifications (no `id` field) get NO response.
 
+Every tool accepts an optional `graph` string argument (see "Multi-graph
+isolation"). `memhub_graphs` takes no arguments and returns the graph registry
+plus counts; use it to discover valid keys before scoping a call.
+
 Tools (thin wrappers over store/graph - each returns the same JSON as the REST counterpart):
-1. `memHub_recall` args `{ query: string, limit?: number, budget?: number, session?: string }` - one-call context recall: top nodes with notes + neighbor labels. Without `budget`: array of full-fat node blocks (legacy shape). With `budget` (200-100000 tokens): `{ nodes: [...], tokens: { used, notesDropped, dupesDropped, nodesDropped, full, saved, savedPct } }` - rank-ordered fill to the budget, near-duplicate notes deduped payload-wide (word-set Jaccard >= 0.8), meta/updatedAt stripped past rank 1, word/sentence-boundary truncation with `...(+N chars)` markers, neighbor labels deduped. `session` (optional) groups the call in the token-savings ledger (default bucket `mcp`).
-2. `memHub_save_note` args `{ text: string, parent?: string, tags?: string[], model?: string, session?: string }`
-3. `memHub_find_nodes` args `{ query: string, limit?: number }`
-4. `memHub_get_node` args `{ id: string }` (response includes `origin` provenance, same shape as REST)
-5. `memHub_create_node` args `{ type: string, label: string, meta?: object }`
-6. `memHub_link_nodes` args `{ source: string, target: string, type?: string, weight?: number }`
-7. `memHub_neighborhood` args `{ id: string, hops?: number }`
-8. `memHub_stats` args `{}` (empty ok)
-9. `memHub_list_notes` args `{ parent?: string, q?: string, tag?: string }`
-10. `memHub_backup` args `{}`
+1. `memhub_recall` args `{ query: string, limit?: number, budget?: number, session?: string }` - one-call context recall: top nodes with notes + neighbor labels. Without `budget`: array of full-fat node blocks (legacy shape). With `budget` (200-100000 tokens): `{ nodes: [...], tokens: { used, notesDropped, dupesDropped, nodesDropped, full, saved, savedPct } }` - rank-ordered fill to the budget, near-duplicate notes deduped payload-wide (word-set Jaccard >= 0.8), meta/updatedAt stripped past rank 1, word/sentence-boundary truncation with `...(+N chars)` markers, neighbor labels deduped. `session` (optional) groups the call in the token-savings ledger (default bucket `mcp`).
+2. `memhub_save_note` args `{ text: string, parent?: string, tags?: string[], model?: string, session?: string }`
+3. `memhub_find_nodes` args `{ query: string, limit?: number }`
+4. `memhub_get_node` args `{ id: string }` (response includes `origin` provenance, same shape as REST)
+5. `memhub_create_node` args `{ type: string, label: string, meta?: object }`
+6. `memhub_link_nodes` args `{ source: string, target: string, type?: string, weight?: number }`
+7. `memhub_neighborhood` args `{ id: string, hops?: number }`
+8. `memhub_stats` args `{}` (empty ok)
+9. `memhub_list_notes` args `{ parent?: string, q?: string, tag?: string }`
+10. `memhub_backup` args `{}` (or `{graph}`)
+11. `memhub_graphs` args `{}` - list isolated graphs and the cumulative view.
 
 The MCP server imports store/graph DIRECTLY (same process, no HTTP needed) - so it works even if the web server isn't running.
 

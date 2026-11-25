@@ -4,7 +4,12 @@ Cross-model memory and knowledge-graph hub for AI coding agents. One shared brai
 for Claude Code, Claude Desktop, opencode, Codex, Gemini CLI, Antigravity, Cursor,
 VS Code / Copilot, Copilot CLI, or any MCP client - with a 3D interactive universe
 web UI - everything local. Core is dependency-free; the semantic layer adds one
-optional local embedding package. Apache-2.0. v1.3.
+optional local embedding package. Apache-2.0. v2.0.
+
+v2.0 adds a **Rust engine** (`rust/`) with isolated per-project graphs and a
+read-only cumulative graph. The JS server stays as the reference and fallback;
+when `rust/target/release/memhubd` exists, `memhub serve` and `memhub mcp`
+delegate to it automatically (`MEMHUB_ENGINE=node` forces JS).
 
 v1.3 adds a **code knowledge graph**: the importer walks your source trees and
 turns every function and module-level variable into a first-class node wired to
@@ -21,6 +26,19 @@ browser --(HTTP :4777)-- api.js --'
 ```
 
 ## Install everywhere (marketplace / installer)
+
+**npm (public edition)** - fresh install, data lives in `~/.memhub-graph`:
+
+```powershell
+npm install -g @dailydoseofstuff/memhub
+memhub setup       # wires Claude Desktop, Claude Code, Cursor, opencode,
+                   # Codex, Gemini, Antigravity, VS Code, Copilot CLI
+memhub serve       # web UI + API on http://127.0.0.1:4777
+```
+
+`memhub setup` re-run after every `npm update -g` (the recorded mcp.js path
+moves with the version). `memhub data` prints where your graph lives;
+`MEMHUB_DATA` overrides it.
 
 **Claude Code - plugin marketplace** (this repo IS the marketplace):
 
@@ -207,6 +225,50 @@ node tools\import.js <root> --max-files 20                # deeper per-project
 - Projects sharing >= 3 distinctive summary words get a weighted `related` edge; weaker legacy related edges are pruned on re-run.
 - Idempotent: re-run anytime, updates in place, never duplicates.
 
+## Rust engine (optional, used automatically when built)
+
+```powershell
+cargo build --release --manifest-path rust/Cargo.toml
+memhub serve        # delegates to rust/target/release/memhubd
+memhub mcp          # same stdio MCP tools, Rust store + layout
+memhub graphs       # isolated project graphs + cumulative "*"
+memhub recompute-layout
+```
+
+- **Same contracts, faster paths.** Both engines implement the REST and MCP
+  surfaces in [CONTRACT.md](CONTRACT.md). Layout math is a line-for-line port
+  (mulberry32, SHA-1, 250 iterations, identical link order), verified
+  bit-identical to `server/src/layout.js`.
+- **Per-project graphs are isolated.** Data lives in
+  `<data>/graphs/<key>/store.json` (+ a fast `store.bin` cache) and a registry
+  in `<data>/graphs.json`. MCP picks the nearest `.git`/`.memhub` project for
+  its default graph; HTTP defaults to `default` or the first registered graph.
+  The cumulative graph `*` merges all graphs read-only. Writes to `*` return
+  400. Override with `MEMHUB_GRAPH`, `?graph=` or `X-MemHub-Graph`.
+- **Measured locally** (`bench/`, 1,200 nodes / 2,700 edges / 3,600 notes,
+  20 iterations each, same store):
+
+  | endpoint | Node | Rust |
+  | --- | ---: | ---: |
+  | cold start | 188 ms | 145 ms |
+  | search p50 | 7.7 ms | 4.7 ms |
+  | budgeted recall p50 | 21.9 ms | 5.7 ms |
+  | graph poll unchanged p50 | 1.3 ms | 0.56 ms |
+  | layout cold | stale, ready in 5.7 s | ready in 0.78 s |
+  | RSS median | 117 MB | 25 MB |
+
+  Budgeted recall projected **91.3% fewer tokens** across 20 coding queries
+  (294,544 -> 25,580), and 83.1% against the agent file re-read baseline
+  (`bench/RESULTS-tokens.md`).
+- **Embeddings stay compatible.** The Rust core never loads a model. It uses
+  stored vectors, and can ask an optional sidecar for query vectors:
+  `node server/src/embed-server.js` (default `http://127.0.0.1:4779/embed`)
+  with `MEMHUB_EMBED_URL=http://127.0.0.1:4779/embed`.
+- **Env:** `MEMHUB_ENGINE=node` force JS, `MEMHUB_BIN` alternate binary,
+  `MEMHUB_GRAPH`, `MEMHUB_PORT`, `MEMHUB_BIND`, `MEMHUB_DATA`,
+  `MEMHUB_EMBED_URL`. Rust serves gzip when the client sends
+  `Accept-Encoding: gzip`.
+
 ## REST API
 
 Same surface over HTTP (CORS *, local only): see [CONTRACT.md](CONTRACT.md).
@@ -222,10 +284,22 @@ Highlights: `GET /api/graph`, `GET /api/node/:id`, `POST /api/node`,
 - **3D math.** Similarity = cosine over stored vectors; mutual top-6 neighbours above 0.35 become soft springs. Communities come from weighted label propagation over the union of real edges (weight 1) and similarity links (weight = cosine), so semantic clusters and hand-made structure share one layout. `web/vendor/3d-force-graph.min.js` is a pinned UMD build (three bundled) - no build step, no CDN.
 - **Zero dependencies (core).** Node built-ins only for store/API/MCP; the embedding model package is the single optional add-on.
 - **Token ledger + savings dash.** Budgeted recalls record full-vs-shipped cost per session and per agent (`MEMHUB_AGENT` env stamped by install.ps1, or an explicit `agent` arg). The web UI's Dashboard shows totals, a saved-vs-spent bar, and per-agent/per-session rollups; `GET /api/tokens` returns `all`, `sessions`, and `agents`. MCP processes POST records to the hub (`POST /api/tokens/record`) when it's up — the HTTP server is the single ledger writer, so concurrent agents never clobber each other's records.
-- **Env vars:** `MEMHUB_PORT` (default 4777), `MEMHUB_DATA` (default `server/data`, used by tests), `MEMHUB_DEBUG` (stderr trace, tagged with pid), `MEMHUB_NO_EMBED=1` (disable embeddings), `MEMHUB_URL` (remote hub for client/MCP ledger records), `MEMHUB_AGENT` (harness label for the savings dash). Client reads `MEMHUB_URL` for a remote hub. Node >= 22.12 (or 24) required.
-- **One shared file** (`server/data/store.json`) - MCP processes and the web
-  server are separate OS processes; a filesystem watcher keeps them coherent
-  (~500ms), and writes are atomic (temp file + rename) with debounced saves.
+- **Env vars:** `MEMHUB_PORT` (default 4777), `MEMHUB_DATA` (default: repo-local
+  `server/data` when it has a store.json - the personal edition - else
+  `~/.memhub-graph` for npm installs; used by tests), `MEMHUB_DEBUG` (stderr
+  trace, tagged with pid), `MEMHUB_NO_EMBED=1` (disable embeddings),
+  `MEMHUB_URL` (remote hub for client/MCP ledger records), `MEMHUB_AGENT`
+  (harness label for the savings dash). Client reads `MEMHUB_URL` for a remote
+  hub. Node >= 22.12 (or 24) required.
+- **Two editions, one codebase.** Public: `npm i -g @dailydoseofstuff/memhub`,
+  per-user data in `~/.memhub-graph`, `memhub setup` wires every harness.
+  Personal: this repo, the pre-existing `server/data/store.json` graph, wired
+  by `install.ps1`. Data-dir logic lives in `server/src/paths.js`.
+- **One store per graph** (Rust: `<data>/graphs/<key>/store.json`; JS:
+  `server/data/store.json`) - MCP processes and the web server are separate OS
+  processes; a filesystem watcher keeps them coherent (~500ms), and writes are
+  atomic (temp file + rename) with debounced saves. The Rust cumulative `*`
+  graph merges all registered graphs at read time.
 - **IDs are deterministic**: `concept:auth-system`, `file:c:/proj/src/app.js` -
   re-adding the same thing updates it instead of duplicating it.
 - **Windows PowerShell 5.1 compatible** CLI.
@@ -236,6 +310,8 @@ Highlights: `GET /api/graph`, `GET /api/node/:id`, `POST /api/node`,
 ```
 memHub/
   server/src/index.js    HTTP entry (port 4777)
+  server/src/engine.js   optional Rust engine handoff
+  server/src/embed-server.js  optional embedding sidecar for Rust
   server/src/api.js      REST routes
   server/src/static.js   static file serving (no traversal)
   server/src/store.js    data layer + persistence + cross-process coherence
@@ -243,6 +319,9 @@ memHub/
   server/src/layout.js   deterministic 3D positions (server-computed map)
   server/src/embed.js    local MiniLM embeddings (optional semantic layer)
   server/src/mcp.js      MCP stdio server (JSON-RPC 2.0)
+  rust/src/              Rust engine (store, manager, graph, layout, HTTP, MCP)
+  rust/tests/            isolation, cumulative read-only, layout, budget, MCP
+  bench/                 Node-vs-Rust latency + token-savings harness
   web/                   3D universe SPA (vanilla, no build; vendored 3D lib)
   client/                PowerShell CLI
   tools/import.js        universal folder-tree importer (projects + files)

@@ -1,3 +1,6 @@
+const engine = require('./engine');
+if (engine.delegate('serve')) return;
+
 const http = require('http');
 const store = require('./store');
 const api = require('./api');

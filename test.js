@@ -9,11 +9,19 @@ const os = require('os');
 const path = require('path');
 const assert = require('assert/strict');
 
-const PORT = 4788;
+const PORT = Number(process.env.MEMHUB_TEST_PORT || 4793);
 const BASE = `http://127.0.0.1:${PORT}`;
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'memhub-test-'));
 const STORE = path.join(DATA, 'store.json');
-const ENV = { ...process.env, MEMHUB_PORT: String(PORT), MEMHUB_DATA: DATA, MEMHUB_NO_EMBED: '1' };
+const ENV = {
+  ...process.env,
+  MEMHUB_PORT: String(PORT),
+  MEMHUB_DATA: DATA,
+  MEMHUB_NO_EMBED: '1',
+  // This suite is the JS reference conformance test; keep the optional Rust
+  // engine from taking over even when its release binary is present.
+  MEMHUB_ENGINE: 'node',
+};
 // point MCP children at THIS test server for ledger records; without this
 // they would POST to the default 4777 and pollute a production ledger
 ENV.MEMHUB_URL = `http://127.0.0.1:${PORT}`;
