@@ -10,8 +10,9 @@ use crate::store::{ApiError, GraphStore};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use percent_encoding::percent_decode_str;
+use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,9 +28,16 @@ struct GraphCacheEntry {
     gz: Arc<Vec<u8>>,
 }
 
+struct LayoutCacheEntry {
+    key: String,
+    plain: Arc<Vec<u8>>,
+    gz: Arc<Vec<u8>>,
+}
+
 pub struct App {
     pub mgr: Arc<Manager>,
     cache: Mutex<HashMap<String, GraphCacheEntry>>,
+    layout_cache: Mutex<HashMap<String, LayoutCacheEntry>>,
     web_dir: PathBuf,
     started: Instant,
 }
@@ -39,6 +47,7 @@ impl App {
         Arc::new(App {
             mgr,
             cache: Mutex::new(HashMap::new()),
+            layout_cache: Mutex::new(HashMap::new()),
             web_dir: web_dir(),
             started: Instant::now(),
         })
@@ -83,6 +92,11 @@ impl App {
 
         if method == Method::Get && path == "/api/graph" {
             let _ = self.respond_graph(req, &query, &graph_key);
+            return;
+        }
+
+        if method == Method::Get && path == "/api/layout" {
+            let _ = self.respond_layout(req, &graph_key);
             return;
         }
 
@@ -197,18 +211,7 @@ impl App {
             return Ok((200, json!({ "ok": true, "session": sess })));
         }
 
-        // ---- deterministic layout ----
-        if *method == Method::Get && path == "/api/layout" {
-            let store = self.mgr.open(graph_key)?;
-            let g = store.read().map_err(|_| ApiError::new(500, "store lock"))?;
-            let rev = embed_rev(&g);
-            drop(g);
-            let mut out = layout_service::ensure(&self.mgr, graph_key);
-            if let Some(o) = out.as_object_mut() {
-                o.insert("rev".to_string(), json!(rev));
-            }
-            return Ok((200, out));
-        }
+        // ---- deterministic layout: handled before routing (raw gzip cache) ----
 
         // ---- node ----
         if let Some(rest) = path.strip_prefix("/api/node/") {
@@ -518,17 +521,31 @@ impl App {
                 }
             }
         }
-        let nodes: Vec<Value> = g.data.nodes.values().map(public_value).collect();
-        let payload = json!({
-            "nodes": nodes,
-            "edges": g.data.edges,
-            "notes": g.data.notes.values().collect::<Vec<_>>(),
-            "embedRev": embed_rev(&g),
-            "rev": rev,
-            "graph": g.key,
-        });
-        drop(g);
+        let nodes: Vec<PublicNodeRef<'_>> = g
+            .data
+            .nodes
+            .values()
+            .map(|n| PublicNodeRef {
+                id: &n.id,
+                kind: &n.kind,
+                label: &n.label,
+                meta: &n.meta,
+                created_at: &n.created_at,
+                updated_at: &n.updated_at,
+                extra: &n.extra,
+            })
+            .collect();
+        let notes: Vec<&crate::model::Note> = g.data.notes.values().collect();
+        let payload = GraphResponse {
+            nodes,
+            edges: &g.data.edges,
+            notes,
+            embed_rev: embed_rev(&g),
+            rev,
+            graph: &g.key,
+        };
         let plain = Arc::new(serde_json::to_vec(&payload).unwrap_or_default());
+        drop(g);
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
         let gz = if enc.write_all(&plain).is_ok() {
             Arc::new(enc.finish().unwrap_or_default())
@@ -540,6 +557,126 @@ impl App {
                 graph_key.to_string(),
                 GraphCacheEntry {
                     rev,
+                    plain: plain.clone(),
+                    gz: gz.clone(),
+                },
+            );
+        }
+        let bytes = if accepts_gzip { gz } else { plain };
+        respond_bytes(req, 200, &bytes, accepts_gzip)
+    }
+
+    fn respond_layout(&self, req: Request, graph_key: &str) -> std::io::Result<()> {
+        let accepts_gzip = req
+            .headers()
+            .iter()
+            .any(|h| h.field.equiv("Accept-Encoding") && h.value.as_str().contains("gzip"));
+        let store = match self.mgr.open(graph_key) {
+            Ok(s) => s,
+            Err(_) => {
+                let bytes = serde_json::to_vec(&json!({
+                    "status": "stale",
+                    "hash": null,
+                    "rev": 0,
+                    "positions": {},
+                    "links": [],
+                }))
+                .unwrap_or_default();
+                return respond_bytes(req, 200, &bytes, false);
+            }
+        };
+
+        let needs_ensure = {
+            let g = match store.read() {
+                Ok(g) => g,
+                Err(_) => return respond_json(req, 500, json!({ "error": "store lock" })),
+            };
+            let fresh = layout_service::is_fresh(&g);
+            if fresh || g.layout_running {
+                let rev = embed_rev(&g);
+                let status = if fresh { "ready" } else { "stale" };
+                let hash_str = g.data.layout.hash.as_deref().unwrap_or("");
+                let key = format!("{rev}|{hash_str}|{status}");
+                if let Ok(cache) = self.layout_cache.lock() {
+                    if let Some(e) = cache.get(graph_key).filter(|e| e.key == key) {
+                        let bytes = if accepts_gzip { e.gz.clone() } else { e.plain.clone() };
+                        drop(cache);
+                        drop(g);
+                        return respond_bytes(req, 200, &bytes, accepts_gzip);
+                    }
+                }
+                let payload = LayoutResponse {
+                    status,
+                    hash: &g.data.layout.hash,
+                    rev: &rev,
+                    positions: &g.data.layout.positions,
+                    links: &g.data.layout.links,
+                };
+                let plain = Arc::new(serde_json::to_vec(&payload).unwrap_or_default());
+                drop(g);
+                return self.cache_and_respond_layout(req, graph_key, key, plain, accepts_gzip);
+            }
+            true
+        };
+
+        if needs_ensure {
+            layout_service::ensure_state(&self.mgr, graph_key);
+        }
+
+        let g = match store.read() {
+            Ok(g) => g,
+            Err(_) => return respond_json(req, 500, json!({ "error": "store lock" })),
+        };
+        let rev = embed_rev(&g);
+        let status = if layout_service::is_fresh(&g) { "ready" } else { "stale" };
+        let hash_str = g.data.layout.hash.as_deref().unwrap_or("");
+        let key = format!("{rev}|{hash_str}|{status}");
+        if let Ok(cache) = self.layout_cache.lock() {
+            if let Some(e) = cache.get(graph_key).filter(|e| e.key == key) {
+                let bytes = if accepts_gzip { e.gz.clone() } else { e.plain.clone() };
+                drop(cache);
+                drop(g);
+                return respond_bytes(req, 200, &bytes, accepts_gzip);
+            }
+        }
+        let payload = LayoutResponse {
+            status,
+            hash: &g.data.layout.hash,
+            rev: &rev,
+            positions: &g.data.layout.positions,
+            links: &g.data.layout.links,
+        };
+        let plain = Arc::new(serde_json::to_vec(&payload).unwrap_or_default());
+        drop(g);
+        self.cache_and_respond_layout(req, graph_key, key, plain, accepts_gzip)
+    }
+
+    fn cache_and_respond_layout(
+        &self,
+        req: Request,
+        graph_key: &str,
+        key: String,
+        plain: Arc<Vec<u8>>,
+        accepts_gzip: bool,
+    ) -> std::io::Result<()> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let gz = if enc.write_all(&plain).is_ok() {
+            Arc::new(enc.finish().unwrap_or_default())
+        } else {
+            Arc::new(Vec::new())
+        };
+        {
+            let mut cache = match self.layout_cache.lock() {
+                Ok(c) => c,
+                Err(e) => e.into_inner(),
+            };
+            if cache.len() > 16 {
+                cache.clear();
+            }
+            cache.insert(
+                graph_key.to_string(),
+                LayoutCacheEntry {
+                    key,
                     plain: plain.clone(),
                     gz: gz.clone(),
                 },
@@ -570,6 +707,41 @@ impl App {
     pub fn uptime_ms(&self) -> u128 {
         self.started.elapsed().as_millis()
     }
+}
+
+#[derive(Serialize)]
+struct PublicNodeRef<'a> {
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    label: &'a str,
+    meta: &'a Value,
+    #[serde(rename = "createdAt")]
+    created_at: &'a str,
+    #[serde(rename = "updatedAt")]
+    updated_at: &'a str,
+    #[serde(flatten)]
+    extra: &'a crate::model::Extra,
+}
+
+#[derive(Serialize)]
+struct GraphResponse<'a> {
+    nodes: Vec<PublicNodeRef<'a>>,
+    edges: &'a [crate::model::Edge],
+    notes: Vec<&'a crate::model::Note>,
+    #[serde(rename = "embedRev")]
+    embed_rev: Value,
+    rev: u64,
+    graph: &'a str,
+}
+
+#[derive(Serialize)]
+struct LayoutResponse<'a> {
+    status: &'static str,
+    hash: &'a Option<String>,
+    rev: &'a Value,
+    positions: &'a BTreeMap<String, [f64; 3]>,
+    links: &'a Vec<LayoutLink>,
 }
 
 fn public_value(n: &crate::model::Node) -> Value {

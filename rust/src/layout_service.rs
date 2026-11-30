@@ -93,45 +93,44 @@ fn stale_payload(g: &GraphStore) -> Value {
     })
 }
 
-fn is_fresh(g: &GraphStore) -> bool {
+pub fn is_fresh(g: &GraphStore) -> bool {
     !g.layout_dirty && g.data.layout.hash.is_some() && !g.data.layout.positions.is_empty()
 }
 
-/// Ensure a layout exists; returns the HTTP payload. Never blocks more than the
-/// synchronous threshold (400 nodes).
-pub fn ensure(mgr: &Arc<Manager>, key: &str) -> Value {
+/// Ensure layout computation has run or been kicked off off-thread without
+/// allocating a `serde_json::Value` payload. Returns `true` when ready.
+pub fn ensure_state(mgr: &Arc<Manager>, key: &str) -> bool {
     let Ok(store) = mgr.open(key) else {
-        return json!({ "status": "stale", "hash": null, "positions": {}, "links": [] });
+        return false;
     };
     let (inp, epoch) = {
         let Ok(g) = store.read() else {
-            return json!({ "status": "stale", "hash": null, "positions": {}, "links": [] });
+            return false;
         };
         if is_fresh(&g) {
-            return ready_payload(&g);
+            return true;
         }
         if g.layout_running {
-            return stale_payload(&g);
+            return false;
         }
         (snapshot(&g), g.layout_epoch)
     };
 
-    // Heavy input preparation runs without holding the store lock.
     let (hash, links) = build_links(&inp);
 
     let mut g = match store.write() {
         Ok(g) => g,
-        Err(_) => return json!({ "status": "stale", "hash": null, "positions": {}, "links": [] }),
+        Err(_) => return false,
     };
     if g.layout_epoch != epoch {
-        return stale_payload(&g);
+        return is_fresh(&g);
     }
     if g.data.layout.hash.as_deref() == Some(hash.as_str())
         && !g.data.layout.positions.is_empty()
     {
         g.data.layout.links = links_json(&links);
         g.layout_dirty = false;
-        return ready_payload(&g);
+        return true;
     }
     if inp.ids.len() <= SYNC_LIMIT {
         let (hash, positions) =
@@ -142,16 +141,14 @@ pub fn ensure(mgr: &Arc<Manager>, key: &str) -> Value {
         g.layout_dirty = false;
         g.dirty = true;
         g.json_dirty = true;
-        return ready_payload(&g);
+        return true;
     }
 
-    // Large graph: compute off-thread, serve the previous map meanwhile.
     g.layout_running = true;
-    let prev = stale_payload(&g);
-    let ids = inp.ids.clone();
-    let vectors = inp.vectors.clone();
-    let hashes = inp.hashes.clone();
-    let types = inp.types.clone();
+    let ids = inp.ids;
+    let vectors = inp.vectors;
+    let hashes = inp.hashes;
+    let types = inp.types;
     drop(g);
     let store2 = store.clone();
     let started = Instant::now();
@@ -161,7 +158,7 @@ pub fn ensure(mgr: &Arc<Manager>, key: &str) -> Value {
         if let Ok(mut g) = store2.write() {
             g.layout_running = false;
             if g.layout_epoch != epoch {
-                return; // data moved while computing; next poll retries
+                return;
             }
             g.data.layout.hash = Some(hash);
             g.data.layout.positions = positions;
@@ -180,7 +177,24 @@ pub fn ensure(mgr: &Arc<Manager>, key: &str) -> Value {
             );
         }
     });
-    prev
+    false
+}
+
+/// Ensure a layout exists; returns the HTTP payload. Never blocks more than the
+/// synchronous threshold (400 nodes).
+pub fn ensure(mgr: &Arc<Manager>, key: &str) -> Value {
+    let ready = ensure_state(mgr, key);
+    let Ok(store) = mgr.open(key) else {
+        return json!({ "status": "stale", "hash": null, "positions": {}, "links": [] });
+    };
+    let Ok(g) = store.read() else {
+        return json!({ "status": "stale", "hash": null, "positions": {}, "links": [] });
+    };
+    if ready || is_fresh(&g) {
+        ready_payload(&g)
+    } else {
+        stale_payload(&g)
+    }
 }
 
 /// Force a synchronous recompute (used by tests and `memhubd bench`).

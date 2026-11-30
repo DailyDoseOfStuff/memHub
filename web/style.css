@@ -352,6 +352,7 @@ input, textarea, select { font: inherit; color: inherit; }
   padding: 0 8px 12px;
 }
 .lib-empty { color: var(--muted); font-size: 12px; padding: 8px; }
+.lib-more { color: var(--muted); font-size: 11px; padding: 4px 12px 6px 30px; font-style: italic; }
 .lib-group { margin-bottom: 4px; }
 .lib-head {
   display: flex;

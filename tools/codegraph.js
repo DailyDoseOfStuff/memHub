@@ -32,6 +32,14 @@ const msIdx = argv.indexOf('--max-symbols');
 if (msIdx >= 0 && argv[msIdx + 1]) MAX_SYMBOLS_PER_FILE = Math.max(1, parseInt(argv[msIdx + 1], 10) || 25);
 const MAX_USED_IN = 10; // top usage sites per symbol
 const CONCURRENCY = 8;
+// Scan an arbitrary directory into its own project node instead of walking
+// every project already in the graph: --root <dir> [--project <slug>].
+const rootIdx = argv.indexOf('--root');
+const ROOT = rootIdx >= 0 ? argv[rootIdx + 1] : null;
+const projIdx = argv.indexOf('--project');
+const PROJ = projIdx >= 0 ? argv[projIdx + 1] : null;
+// Isolated graphs: memHub picks the graph from this header.
+const GRAPH = process.env.MEMHUB_GRAPH || null;
 
 const CODE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.rs', '.swift']);
 const SKIP_DIRS = new Set([
@@ -67,9 +75,11 @@ async function api(method, p, body) {
   let lastErr;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
+      const headers = body ? { 'Content-Type': 'application/json' } : {};
+      if (GRAPH) headers['X-MemHub-Graph'] = GRAPH;
       const res = await fetch(BASE + p, {
         method,
-        headers: body ? { 'Content-Type': 'application/json' } : {},
+        headers,
         body: body ? JSON.stringify(body) : undefined,
       });
       const json = await res.json().catch(() => ({}));
@@ -190,23 +200,32 @@ function wordCounts(text) {
 // ---- main -------------------------------------------------------------------
 (async () => {
   if (argv.includes('--verify-only')) { await verify(); return; }
-  const graph = await api('GET', '/api/graph');
+  const graph = ROOT ? { nodes: [] } : await api('GET', '/api/graph');
   const projectNodes = graph.nodes.filter((n) => n.type === 'project');
   const projects = [];
-  for (const p of projectNodes) {
-    let dir = p.meta && p.meta.path;
-    if (PATH_OVERRIDES[p.id]) dir = PATH_OVERRIDES[p.id];
-    if (!dir || !fs.existsSync(dir)) continue;
-    projects.push({ id: p.id, label: p.label, dir });
-  }
-  for (const ep of EXTRA_PROJECTS) {
-    if (projectNodes.some((p) => p.id === ep.id)) {
-      const existing = projects.find((p) => p.id === ep.id);
-      if (existing) continue;
+  if (ROOT) {
+    const dir = path.resolve(ROOT);
+    if (!fs.existsSync(dir)) { console.error(`--root ${dir}: not found`); process.exit(1); }
+    const label = PROJ || path.basename(dir);
+    const id = `project:${label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')}`;
+    if (!DRY) await api('POST', '/api/node', { type: 'project', label, meta: { path: dir } });
+    projects.push({ id, label, dir });
+  } else {
+    for (const p of projectNodes) {
+      let dir = p.meta && p.meta.path;
+      if (PATH_OVERRIDES[p.id]) dir = PATH_OVERRIDES[p.id];
+      if (!dir || !fs.existsSync(dir)) continue;
+      projects.push({ id: p.id, label: p.label, dir });
     }
-    if (fs.existsSync(ep.path)) {
-      if (!DRY) await api('POST', '/api/node', { type: 'project', label: ep.label, meta: { path: ep.path } });
-      projects.push({ id: ep.id, label: ep.label, dir: ep.path });
+    for (const ep of EXTRA_PROJECTS) {
+      if (projectNodes.some((p) => p.id === ep.id)) {
+        const existing = projects.find((p) => p.id === ep.id);
+        if (existing) continue;
+      }
+      if (fs.existsSync(ep.path)) {
+        if (!DRY) await api('POST', '/api/node', { type: 'project', label: ep.label, meta: { path: ep.path } });
+        projects.push({ id: ep.id, label: ep.label, dir: ep.path });
+      }
     }
   }
   const filtered = ONLY ? projects.filter((p) => p.id === `project:${ONLY}` || p.label.toLowerCase() === ONLY.toLowerCase()) : projects;

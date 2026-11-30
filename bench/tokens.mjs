@@ -47,6 +47,7 @@ Options:
   --out <file>         Markdown output (default: bench/RESULTS-tokens.md)
   --json <file>        Optional JSON output
   --timeout-ms <n>     Per-request timeout (default: 30000)
+  --graph <key>        Scope recall to one graph (default: server default)
   --help, -h           Show this help
 
 Requires a seeded or real server. Example:
@@ -67,6 +68,7 @@ function parseArgs(argv) {
     out: path.join(HERE, 'RESULTS-tokens.md'),
     json: null,
     timeoutMs: 30000,
+    graph: null,
     help: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -93,13 +95,17 @@ function parseArgs(argv) {
     } else if (a === '--out') opts.out = path.resolve(val());
     else if (a === '--json') opts.json = path.resolve(val());
     else if (a === '--timeout-ms') opts.timeoutMs = num();
+    else if (a === '--graph') opts.graph = val();
     else throw new Error(`unknown option: ${a}`);
   }
   return opts;
 }
 
-async function get(baseUrl, pathname, timeoutMs) {
-  const res = await fetch(baseUrl + pathname, {
+async function get(baseUrl, pathname, timeoutMs, graph) {
+  const url = graph
+    ? baseUrl + pathname + (pathname.includes('?') ? '&' : '?') + 'graph=' + encodeURIComponent(graph)
+    : baseUrl + pathname;
+  const res = await fetch(url, {
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -158,8 +164,8 @@ async function main() {
     const budgetedPath = `${base}&budget=${opts.budget}`;
 
     try {
-      const legacy = await get(opts.baseUrl, base, opts.timeoutMs);
-      const budgeted = await get(opts.baseUrl, budgetedPath, opts.timeoutMs);
+      const legacy = await get(opts.baseUrl, base, opts.timeoutMs, opts.graph);
+      const budgeted = await get(opts.baseUrl, budgetedPath, opts.timeoutMs, opts.graph);
       if (legacy.status !== 200) throw new Error(`legacy recall HTTP ${legacy.status}`);
       if (budgeted.status !== 200) throw new Error(`budgeted recall HTTP ${budgeted.status}`);
 
@@ -184,7 +190,7 @@ async function main() {
           if (!id || seen.has(id)) continue;
           seen.add(id);
           try {
-            const node = await get(opts.baseUrl, `/api/node/${encodeURIComponent(id)}`, opts.timeoutMs);
+            const node = await get(opts.baseUrl, `/api/node/${encodeURIComponent(id)}`, opts.timeoutMs, opts.graph);
             if (node.status === 200) baselineChars += node.chars;
             else baselineErrors++;
           } catch {

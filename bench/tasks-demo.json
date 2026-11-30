@@ -1,0 +1,12 @@
+[
+  { "id": 1, "category": "bug", "q": "refresh token rejected on second call after rotation" },
+  { "id": 2, "category": "locate", "q": "which file writes sessions to disk" },
+  { "id": 3, "category": "decision", "q": "decision json file store versus sqlite" },
+  { "id": 4, "category": "bug", "q": "rate limiter keeps client blocked after 429" },
+  { "id": 5, "category": "bug", "q": "task due exactly at midnight missing from due list" },
+  { "id": 6, "category": "decision", "q": "webhook retry attempt cap and backoff" },
+  { "id": 7, "category": "task", "q": "make store writes atomic temp file rename" },
+  { "id": 8, "category": "bug", "q": "malformed POST body returns 500 instead of 400" },
+  { "id": 9, "category": "architecture", "q": "entry point and module layout of taskboard" },
+  { "id": 10, "category": "decision", "q": "why tokens are stored as sha256 hashes" }
+]

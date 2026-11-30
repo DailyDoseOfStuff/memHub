@@ -29,6 +29,8 @@
 
   const $ = (id) => document.getElementById(id);
   let graphData = { nodes: [], edges: [] };
+  let nodeById = new Map();
+  let libGroupsCache = null; // { rev, groups, noteCount }
   let selectedNodeId = null;
   let forceGraph = null;
   let sidebarPin = false;
@@ -180,6 +182,8 @@
     $('search-results').classList.add('hidden');
     $('graph-empty').classList.add('hidden');
     graphData = { nodes: [], edges: [] };
+    nodeById = new Map();
+    libGroupsCache = null;
     if (forceGraph) { forceGraph.setGraph(selectedGraph); forceGraph.reset(); }
     renderLibrary();
     renderSidebar();
@@ -194,7 +198,10 @@
     renderGraphSelect();
     syncReadOnly();
     resetViewState();
-    await Promise.all([loadLayout(), loadGraph(true)]).catch(() => {});
+    // Layout first: the graph renders its final coordinates in one pass instead
+    // of simulating 10k nodes, then re-rendering when the map lands.
+    await loadLayout().catch(() => {});
+    await loadGraph(true).catch(() => {});
     pollTokens();
     renderRecents();
   }
@@ -227,12 +234,14 @@
     if (reqGraph !== selectedGraph) return;
     graphRev = data.rev;
     graphData = data;
+    nodeById = new Map((graphData.nodes || []).map((n) => [n.id, n]));
+    libGroupsCache = null;
     $('graph-empty').classList.toggle('hidden', graphData.nodes.length > 0);
     forceGraph.setData(graphData);
     renderProjectFilter();
     applyGraphFilter();
     renderLibrary();
-    if (selectedNodeId && !graphData.nodes.find((n) => n.id === selectedNodeId)) {
+    if (selectedNodeId && !nodeById.has(selectedNodeId)) {
       selectedNodeId = null;
       renderSidebar();
     }
@@ -300,11 +309,22 @@
     forceGraph.setFilter(visibleTypes(), allowed);
   }
 
+  function updateLibraryActive() {
+    const body = $('library-body');
+    if (!body) return;
+    const prev = body.querySelector('.lib-node.active');
+    if (prev) prev.classList.remove('active');
+    if (!selectedNodeId) return;
+    for (const el of body.querySelectorAll('.lib-node')) {
+      if (el.dataset.id === selectedNodeId) { el.classList.add('active'); break; }
+    }
+  }
+
   async function selectNode(id) {
     const reqGraph = selectedGraph;
     selectedNodeId = id;
     if (id) pushRecent(id);
-    renderLibrary(); // keep the library column's active row in sync
+    updateLibraryActive(); // keep the library column's active row in sync without rebuilding DOM
     location.hash = id ? '#' + encodeURIComponent(id) : '';
     if (id) {
       try {
@@ -320,7 +340,6 @@
       renderSidebar();
     }
     forceGraph.select(id);
-    applyGraphFilter();
   }
 
   /* ---------- project filter dropdown ---------- */
@@ -350,20 +369,25 @@
 
   let libOpenSet = null; // null = all open
   let libQuery = '';
+  let libTimer = null;
+  let libEventsBound = false;
 
-  function renderLibrary() {
-    const body = $('library-body');
-    if (!body) return;
-    const q = libQuery.toLowerCase();
+  function computeLibraryGroups() {
     const nodes = graphData.nodes || [];
     const edges = graphData.edges || [];
+    const key = `${graphRev || 0}|${nodes.length}|${edges.length}`;
+    if (libGroupsCache && libGroupsCache.key === key) return libGroupsCache;
+
     const noteCount = {};
     for (const n of graphData.notes || []) {
       if (n.parent) noteCount[n.parent] = (noteCount[n.parent] || 0) + 1;
     }
     // first project wins membership (mirrors layout.js galaxy rule)
-    const projectIds = nodes.filter((n) => n.type === 'project').map((n) => n.id);
-    const projectSet = new Set(projectIds);
+    const projectIds = [];
+    const projectSet = new Set();
+    for (const n of nodes) {
+      if (n.type === 'project') { projectIds.push(n.id); projectSet.add(n.id); }
+    }
     const memberOf = new Map();
     for (const e of edges) {
       if (projectSet.has(e.source) && !projectSet.has(e.target) && !memberOf.has(e.target)) memberOf.set(e.target, e.source);
@@ -378,6 +402,44 @@
       if (!p && n.meta && typeof n.meta.project === 'string' && projectSet.has(n.meta.project)) p = n.meta.project;
       (p && byProject.has(p) ? byProject.get(p) : orphans).push(n);
     }
+    const groups = projectIds
+      .map((pid) => ({ node: nodeById.get(pid) || nodes.find((n) => n.id === pid), members: byProject.get(pid) }))
+      .filter((g) => g.node);
+    if (orphans.length) groups.push({ node: null, members: orphans });
+    libGroupsCache = { key, groups, noteCount };
+    return libGroupsCache;
+  }
+
+  function renderLibrary() {
+    const body = $('library-body');
+    if (!body) return;
+    if (!libEventsBound) {
+      libEventsBound = true;
+      const onActivate = (el) => {
+        const nodeEl = el.closest('.lib-node');
+        if (nodeEl && body.contains(nodeEl)) { selectNode(nodeEl.dataset.id); return; }
+        const headEl = el.closest('.lib-head');
+        if (headEl && body.contains(headEl)) {
+          const gid = headEl.dataset.gid;
+          if (libOpenSet === null) {
+            libOpenSet = new Set();
+            body.querySelectorAll('.lib-head').forEach((x) => libOpenSet.add(x.dataset.gid));
+          }
+          if (libOpenSet.has(gid)) libOpenSet.delete(gid); else libOpenSet.add(gid);
+          renderLibrary();
+        }
+      };
+      body.addEventListener('click', (e) => onActivate(e.target));
+      body.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          const nodeEl = e.target.closest('.lib-node');
+          if (nodeEl && body.contains(nodeEl)) { e.preventDefault(); selectNode(nodeEl.dataset.id); }
+        }
+      });
+    }
+    const q = libQuery.toLowerCase();
+    const nodes = graphData.nodes || [];
+    const { groups, noteCount } = computeLibraryGroups();
     const matches = (n) => {
       if (!q) return true;
       return String(n.label).toLowerCase().includes(q) ||
@@ -386,22 +448,35 @@
     };
     const row = (n) => {
       const nc = noteCount[n.id] || 0;
-      return `<div class="lib-node${selectedNodeId === n.id ? ' active' : ''}" data-id="${esc(n.id)}">
+      return `<div class="lib-node${selectedNodeId === n.id ? ' active' : ''}" data-id="${esc(n.id)}" tabindex="0" role="button">
         <span class="swatch" style="background:${TYPE_COLORS[n.type] || '#8b949e'}"></span>
         <span class="lib-txt"><span class="lib-label">${esc(n.label)}</span><span class="lib-sub">${esc(storedSummary(n, nc))}</span></span>
       </div>`;
     };
-    const groups = projectIds
-      .map((pid) => ({ node: nodes.find((n) => n.id === pid), members: byProject.get(pid) }))
-      .filter((g) => g.node);
-    if (orphans.length) groups.push({ node: null, members: orphans });
-    const total = nodes.filter(matches).length;
+    // 10k library rows block the first paint; render a bounded window and keep
+    // the real counts in the group badges. Search raises the cap so filtering
+    // still finds anything.
+    const CAP = q ? 400 : 1200;
+    let emitted = 0;
+    let totalMatches = 0;
     body.innerHTML = groups.map((g) => {
-      const members = g.members.filter(matches);
-      const inGroup = g.node && matches(g.node);
+      const members = q ? g.members.filter(matches) : g.members;
+      const inGroup = g.node && (!q || matches(g.node));
       if (!members.length && !inGroup) return '';
-      const open = libOpenSet ? libOpenSet.has(g.node ? g.node.id : '__orphans') : true;
-      const id = g.node ? esc(g.node.id) : '__orphans';
+      totalMatches += members.length + (inGroup ? 1 : 0);
+      const gidRaw = g.node ? g.node.id : '__orphans';
+      const open = libOpenSet ? libOpenSet.has(gidRaw) : true;
+      let inner = '';
+      let hidden = 0;
+      if (open) {
+        const room = Math.max(0, CAP - emitted);
+        const shown = members.slice(0, room);
+        emitted += shown.length;
+        hidden = members.length - shown.length;
+        inner = (inGroup ? row(g.node) : '') + shown.map(row).join('') +
+          (hidden > 0 ? `<div class="lib-more">+${hidden} more - use the filter to narrow</div>` : '');
+      }
+      const id = esc(gidRaw);
       const dot = g.node ? `<span class="swatch" style="background:${TYPE_COLORS.project}"></span>` : '<span class="swatch" style="background:#8b949e"></span>';
       const label = g.node ? esc(g.node.label) : 'Unassigned stars';
       const sub = g.node ? storedSummary(g.node, noteCount[g.node.id] || 0) : '';
@@ -410,22 +485,9 @@
           ${dot}<span class="lib-txt"><span class="lib-label">${label}</span>${sub ? `<span class="lib-sub">${esc(sub)}</span>` : ''}</span>
           <span class="lib-count">${members.length + (g.node && 1 || 0)}</span><span class="lib-caret">${open ? '&#9662;' : '&#9656;'}</span>
         </div>
-        ${g.node && inGroup ? row(g.node) : ''}
-        ${members.map(row).join('')}
+        ${inner}
       </div>`;
-    }).join('') || `<p class="lib-empty">${total ? 'No matches' : 'No nodes yet'}</p>`;
-
-    body.querySelectorAll('.lib-node').forEach((r) => bindRow(r, () => selectNode(r.dataset.id)));
-    body.querySelectorAll('.lib-head').forEach((h) =>
-      h.addEventListener('click', () => {
-        const gid = h.dataset.gid;
-        if (libOpenSet === null) {
-          libOpenSet = new Set();
-          body.querySelectorAll('.lib-head').forEach((x) => libOpenSet.add(x.dataset.gid));
-        }
-        if (libOpenSet.has(gid)) libOpenSet.delete(gid); else libOpenSet.add(gid);
-        renderLibrary();
-      }));
+    }).join('') || `<p class="lib-empty">${nodes.length && totalMatches === 0 ? 'No matches' : 'No nodes yet'}</p>`;
   }
 
   /* ---------- recents trail ---------- */
@@ -433,7 +495,7 @@
     const box = $('recents');
     const chips = recents
       .map((id) => {
-        const n = graphData.nodes.find((x) => x.id === id);
+        const n = nodeById.get(id) || graphData.nodes.find((x) => x.id === id);
         return n ? `<span class="chip-mini" data-id="${esc(id)}" tabindex="0" role="button">${esc(n.label)}</span>` : null;
       })
       .filter(Boolean);
@@ -766,7 +828,8 @@
     $('graph-select').addEventListener('change', (e) => { switchGraph(e.target.value); });
     $('library-search').addEventListener('input', (e) => {
       libQuery = e.target.value.trim();
-      renderLibrary();
+      clearTimeout(libTimer);
+      libTimer = setTimeout(renderLibrary, 120);
     });
     $('library-collapse').addEventListener('click', () => {
       const lib = $('library');
@@ -809,10 +872,8 @@
     loadGraphs().then(() => {
       pollHealth();
       setInterval(pollHealth, 15000);
-      loadLayout();
-      // ready layout replaces the random seed; hash change = fresh map
-      setInterval(() => { if (!document.hidden) loadLayout(); }, 30000);
-      loadGraph().then(() => {
+      // Layout before graph: one render at final coordinates, no reheat.
+      loadLayout().catch(() => {}).then(() => loadGraph()).then(() => {
         renderRecents(); // label the persisted ids now that graphData is loaded
         const hid = location.hash.slice(1);
         if (hid) selectNode(decodeURIComponent(hid));
@@ -821,6 +882,8 @@
         // instead of leaving a blank graph forever
         setTimeout(() => loadGraph(true).catch(() => {}), 2000);
       });
+      // ready layout replaces the random seed; hash change = fresh map
+      setInterval(() => { if (!document.hidden) loadLayout(); }, 30000);
       // token-savings bar: server ledger populated by budgeted recall calls
       pollTokens();
       setInterval(() => { if (!document.hidden) pollTokens(); }, 5000);

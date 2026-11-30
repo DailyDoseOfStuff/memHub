@@ -21,9 +21,9 @@ pub const MAX_NODES: usize = 2000;
 pub const ITERS: usize = 250;
 
 const REP: f64 = 25000.0; // pairwise repulsion magnitude (f = REP / d^2)
-const GRAV: f64 = 0.02; // pull toward the origin
-const SPRING: f64 = 0.08; // link stiffness
-const GALAXY_PULL: f64 = 0.02; // member -> core drift per iteration
+const GRAV: f64 = 0.0025; // gentle drift toward origin so islands stay reachable without boxing
+const SPRING: f64 = 0.15; // link stiffness
+const GALAXY_PULL: f64 = 0.04; // member -> core drift per iteration
 const CORE_REPEL: f64 = 4.0; // extra repulsion multiplier between two cores
 /// Below this node count the parallel repulsion overhead is not worth it.
 const PARALLEL_MIN: usize = 128;
@@ -87,8 +87,7 @@ pub fn mutual_knn(
         .collect();
 
     // top[i] holds indices into `entries`, in ranking order (best first).
-    let mut top: Vec<Vec<usize>> = Vec::with_capacity(entries.len());
-    for i in 0..entries.len() {
+    let compute_row = |i: usize| -> Vec<usize> {
         let mut cand: Vec<(usize, f64)> = Vec::new();
         for j in 0..entries.len() {
             if i == j {
@@ -106,8 +105,13 @@ pub fn mutual_knn(
                 .then_with(|| entries[a.0].0.cmp(entries[b.0].0))
         });
         cand.truncate(k);
-        top.push(cand.into_iter().map(|(j, _)| j).collect());
-    }
+        cand.into_iter().map(|(j, _)| j).collect()
+    };
+    let top: Vec<Vec<usize>> = if entries.len() >= PARALLEL_MIN {
+        (0..entries.len()).into_par_iter().map(compute_row).collect()
+    } else {
+        (0..entries.len()).map(compute_row).collect()
+    };
 
     let mut out: Vec<Link> = Vec::new();
     let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -367,22 +371,18 @@ pub fn compute_layout(
     let r0 = 70.0 * (n as f64).cbrt();
     let mut pos = vec![0.0f64; n * 3];
     for i in 0..n {
-        // Box-Muller gaussian on a shell: four draws per node, in id order.
-        let u1 = {
-            let v = pr.next();
-            if v == 0.0 {
-                1e-9
-            } else {
-                v
-            }
-        };
+        // Uniform 3D spherical cloud (not axis-aligned box), four draws per node.
+        let u1 = pr.next().max(1e-9);
         let u2 = pr.next();
         let u3 = pr.next();
         let u4 = pr.next();
-        let r = (-2.0 * u1.ln()).sqrt() % r0 + r0 * 0.3;
-        pos[i * 3] = r * (2.0 * std::f64::consts::PI * u2).cos();
-        pos[i * 3 + 1] = r * (2.0 * std::f64::consts::PI * u3).sin();
-        pos[i * 3 + 2] = r0 * (u4 * 2.0 - 1.0);
+        let theta = 2.0 * std::f64::consts::PI * u2;
+        let cos_phi = 2.0 * u3 - 1.0;
+        let sin_phi = (1.0 - cos_phi * cos_phi).max(0.0).sqrt();
+        let rad = r0 * (0.2 + 0.8 * u1.cbrt()) * (0.5 + u4);
+        pos[i * 3] = rad * sin_phi * theta.cos();
+        pos[i * 3 + 1] = rad * sin_phi * theta.sin();
+        pos[i * 3 + 2] = rad * cos_phi;
     }
 
     // --- relaxation ---------------------------------------------------------
@@ -391,7 +391,7 @@ pub fn compute_layout(
         for d in disp.iter_mut() {
             *d = 0.0;
         }
-        let max_step = 60.0 * (1.0 - it as f64 / ITERS as f64) + 3.0;
+        let max_step = 80.0 * (1.0 - it as f64 / ITERS as f64) + 4.0;
 
         // Repulsion over all pairs; two galaxy cores push harder.
         //
@@ -421,14 +421,14 @@ pub fn compute_layout(
             disp[pb + 2] -= dz * f;
         }
 
-        // Gravity, galaxy drift and integration. Positions update in place in
-        // ascending index order, so a member may read its core already moved
-        // this iteration -- exactly as the JS implementation does.
+        // Radial step clamping (never per-axis, which would squash into a cube),
+        // gentle centering, and galaxy drift.
         for i in 0..n {
             let p = i * 3;
-            pos[p] += clamp_step(disp[p], max_step) - pos[p] * GRAV;
-            pos[p + 1] += clamp_step(disp[p + 1], max_step) - pos[p + 1] * GRAV;
-            pos[p + 2] += clamp_step(disp[p + 2], max_step) - pos[p + 2] * GRAV;
+            let (dx, dy, dz) = clamp_vec3(disp[p], disp[p + 1], disp[p + 2], max_step);
+            pos[p] += dx - pos[p] * GRAV;
+            pos[p + 1] += dy - pos[p + 1] * GRAV;
+            pos[p + 2] += dz - pos[p + 2] * GRAV;
             let c = member_core[i];
             if c >= 0 {
                 let cp = c as usize * 3;
@@ -570,13 +570,13 @@ fn rest_length(l: &Link) -> f64 {
     }
 }
 
-fn clamp_step(v: f64, max: f64) -> f64 {
-    if v > max {
-        max
-    } else if v < -max {
-        -max
+fn clamp_vec3(dx: f64, dy: f64, dz: f64, max: f64) -> (f64, f64, f64) {
+    let mag = (dx * dx + dy * dy + dz * dz).sqrt();
+    if mag > max && mag > 0.0 {
+        let s = max / mag;
+        (dx * s, dy * s, dz * s)
     } else {
-        v
+        (dx, dy, dz)
     }
 }
 
