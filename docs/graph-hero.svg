@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="620" viewBox="0 0 1200 620" role="img" aria-labelledby="title desc">
+  <title id="title">memHub universe</title>
+  <desc id="desc">A force-directed knowledge graph: projects, files, functions and decisions as nodes, grouped into colour-coded clusters and connected by edges.</desc>
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="42%" r="72%">
+      <stop offset="0%" stop-color="#12203a"/>
+      <stop offset="60%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#070b14"/>
+    </radialGradient>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="620" fill="url(#bg)"/>
+
+  <g stroke-opacity="0.22" stroke-width="1.4" fill="none">
+    <g stroke="#38bdf8">
+      <path d="M232 196 352 128 470 190 430 316 300 348 214 286Z"/>
+      <path d="M232 196 300 348M352 128 430 316M470 190 300 348"/>
+      <path d="M352 128 470 190M214 286 352 128"/>
+    </g>
+    <g stroke="#a78bfa">
+      <path d="M612 118 716 176 690 292 584 318 536 214Z"/>
+      <path d="M612 118 690 292M716 176 584 318M536 214 690 292"/>
+    </g>
+    <g stroke="#34d399">
+      <path d="M854 150 964 202 1010 314 916 392 806 330 792 214Z"/>
+      <path d="M854 150 1010 314M964 202 806 330M916 392 792 214M854 150 916 392"/>
+    </g>
+    <g stroke="#fbbf24">
+      <path d="M402 430 520 476 486 566 358 556 312 486Z"/>
+      <path d="M402 430 486 566M520 476 358 556M402 430 556 476" />
+    </g>
+    <g stroke="#f472b6">
+      <path d="M700 432 816 452 852 552 738 588 654 522Z"/>
+      <path d="M700 432 852 552M816 452 738 588"/>
+    </g>
+    <g stroke="#94a3b8">
+      <path d="M470 190 584 214M690 292 806 330M690 292 700 432M520 476 654 522M430 316 520 476M1010 314 852 552M300 348 402 430"/>
+    </g>
+  </g>
+
+  <g filter="url(#glow)">
+    <circle cx="232" cy="196" r="10" fill="#38bdf8"/>
+    <circle cx="352" cy="128" r="8" fill="#38bdf8"/>
+    <circle cx="470" cy="190" r="11" fill="#38bdf8"/>
+    <circle cx="430" cy="316" r="7" fill="#38bdf8"/>
+    <circle cx="300" cy="348" r="9" fill="#38bdf8"/>
+    <circle cx="214" cy="286" r="6" fill="#38bdf8"/>
+
+    <circle cx="612" cy="118" r="12" fill="#a78bfa"/>
+    <circle cx="716" cy="176" r="7" fill="#a78bfa"/>
+    <circle cx="690" cy="292" r="10" fill="#a78bfa"/>
+    <circle cx="584" cy="318" r="8" fill="#a78bfa"/>
+    <circle cx="536" cy="214" r="6" fill="#a78bfa"/>
+
+    <circle cx="854" cy="150" r="9" fill="#34d399"/>
+    <circle cx="964" cy="202" r="11" fill="#34d399"/>
+    <circle cx="1010" cy="314" r="7" fill="#34d399"/>
+    <circle cx="916" cy="392" r="8" fill="#34d399"/>
+    <circle cx="806" cy="330" r="6" fill="#34d399"/>
+    <circle cx="792" cy="214" r="7" fill="#34d399"/>
+
+    <circle cx="402" cy="430" r="10" fill="#fbbf24"/>
+    <circle cx="520" cy="476" r="7" fill="#fbbf24"/>
+    <circle cx="486" cy="566" r="6" fill="#fbbf24"/>
+    <circle cx="358" cy="556" r="8" fill="#fbbf24"/>
+    <circle cx="312" cy="486" r="6" fill="#fbbf24"/>
+
+    <circle cx="700" cy="432" r="11" fill="#f472b6"/>
+    <circle cx="816" cy="452" r="7" fill="#f472b6"/>
+    <circle cx="852" cy="552" r="9" fill="#f472b6"/>
+    <circle cx="738" cy="588" r="6" fill="#f472b6"/>
+    <circle cx="654" cy="522" r="7" fill="#f472b6"/>
+  </g>
+
+  <g font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="13" fill="#94a3b8">
+    <text x="36" y="44" fill="#e2e8f0" font-size="18" font-weight="600">memHub universe</text>
+    <text x="36" y="66">projects · files · functions · decisions · notes, one graph</text>
+
+    <g transform="translate(36, 560)">
+      <circle cx="0" cy="0" r="6" fill="#38bdf8"/><text x="14" y="4">project cluster</text>
+      <circle cx="140" cy="0" r="6" fill="#a78bfa"/><text x="154" y="4">concepts</text>
+      <circle cx="250" cy="0" r="6" fill="#34d399"/><text x="264" y="4">code</text>
+      <circle cx="326" cy="0" r="6" fill="#fbbf24"/><text x="340" y="4">decisions</text>
+      <circle cx="440" cy="0" r="6" fill="#f472b6"/><text x="454" y="4">sessions</text>
+    </g>
+  </g>
+</svg>

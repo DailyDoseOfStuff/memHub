@@ -26,6 +26,10 @@ extraction quality. No schema break: older stores load unchanged.
 
 ### Changed
 
+- README restructured around the query-instead-of-grep story: quickstart,
+  capability and situation tables, measured benchmarks, install and MCP
+  sections, limits, env vars, privacy and a full command reference. Added
+  `docs/logo.svg` and `docs/graph-hero.svg`.
 - `store.upsertEdge` accepts optional `meta`; `POST /api/edge` and the Rust
   engine pass it through, so confidence survives both engines.
 - MCP runs on the JS implementation so analysis tools are available whichever
