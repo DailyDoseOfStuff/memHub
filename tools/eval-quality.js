@@ -18,20 +18,21 @@ const BUDGETS = bIdx >= 0 && argv[bIdx + 1]
   ? argv[bIdx + 1].split(',').map((x) => parseInt(x, 10)).filter(Boolean)
   : [1500, 800, 400];
 
-// expect: string or array of substrings — top hit matches if ANY one matches.
+// Self-contained golden set for a graph imported from this repository: import
+// the repo (tools/import.js + tools/codegraph.js --root .) before running.
+// expect: string or array of substrings - top hit matches if ANY one matches.
 // query -> { expect: nodeId substring(s) for top hit, facts: substrings that a
-// GOOD context payload should contain }. Facts come from real labels/paths.
+// GOOD context payload should contain }.
 const GOLDEN = [
-  { q: 'upsert node into the graph store', expect: 'store.js', facts: ['upsertnode', 'store.js', 'addnote', 'ensureconceptnode'] },
-  { q: 'budget recall context tokens saved', expect: ['decision:token-budgeted-recall', 'graph.js'], facts: ['recallcontext', 'graph.js', 'token'] },
+  { q: 'upsert node into the graph store', expect: 'store.js', facts: ['upsertnode', 'store.js'] },
+  { q: 'budget recall context tokens saved', expect: ['graph.js', 'token-budgeted-recall'], facts: ['recallcontext', 'graph.js', 'token'] },
   { q: 'watch file reload external store change', expect: 'store.js', facts: ['watchexternal', 'savetimer'] },
-  { q: 'discord bot command handler', expect: 'discord', facts: ['discord'] },
-  { q: 'anime anilist sync media list', expect: 'animetracking', facts: ['anilist'] },
-  { q: 'sat question bank ics export', expect: 'sat-question-bank', facts: ['ics'] },
-  { q: 'rust overlay window crate', expect: 'tft-overlay', facts: ['overlay', '.rs'] },
-  { q: 'rust agent loop anthropic client', expect: 'mini-dsh', facts: ['agent_loop', 'anthropic', '.rs'] },
-  { q: 'pdf reader music stand swift', expect: 'musicstand', facts: ['pdfstore', 'readerview'] },
-  { q: 'flashcard srs review deck', expect: ['flashcarddeck', 'lumen'], facts: ['lumen', 'deck'] },
+  { q: 'stdio mcp json rpc tools list', expect: 'mcp.js', facts: ['initialize', 'tools/list', 'mcp'] },
+  { q: 'http routes graph recall endpoints', expect: 'api.js', facts: ['/api/recall', '/api/graph'] },
+  { q: 'deterministic 3d layout coordinates', expect: ['layout.js', 'layout.rs'], facts: ['computelayout', 'layout'] },
+  { q: 'embedding model vectors', expect: 'embed.js', facts: ['embedding', 'minilm'] },
+  { q: 'three js universe web view', expect: ['graph3d.js', 'app.js'], facts: ['graph3d', 'three'] },
+  { q: 'install and wire mcp clients', expect: ['install.ps1', 'setup'], facts: ['mcp', 'install'] },
 ];
 
 const est = (s) => Math.ceil(String(s || '').length / 4);

@@ -1,4 +1,4 @@
-﻿# memHub - Cross-Model Memory & Knowledge Graph Hub
+# memHub - Cross-Model Memory & Knowledge Graph Hub
 
 A local web app + API that lets ANY AI model (Claude Code, opencode, Antigravity, Cursor, any MCP client) share one persistent memory: a knowledge graph of projects, files, concepts, decisions, and sessions, PLUS freeform context notes. Renders as an interactive Obsidian-style graph web UI.
 
@@ -21,7 +21,7 @@ A local web app + API that lets ANY AI model (Claude Code, opencode, Antigravity
     }
     ```
   - Node types: `project`, `file`, `concept`, `person`, `decision`, `session`, `note`.
-  - IDs: `type:sanitized-label` e.g. `file:C:\proj\src\app.js` â†’ deterministic; concept nodes use `concept:auth-system` (slugified).
+  - IDs: `type:sanitized-label` e.g. `file:C:\proj\src\app.js` → deterministic; concept nodes use `concept:auth-system` (slugified).
   - `server/src/api.js` - REST routes. All JSON. See "API contract" below.
   - `server/src/graph.js` - graph algorithms: neighbors(id, hops), search(q), stats(), backup().
   - `server/src/static.js` - serves `web/` files with correct MIME types, path traversal protected.
@@ -29,7 +29,7 @@ A local web app + API that lets ANY AI model (Claude Code, opencode, Antigravity
 - **web/** - vanilla JS SPA, no build step, no CDN. Files:
   - `web/index.html`, `web/app.js`, `web/graph3d.js`, `web/style.css` (dark theme), `web/vendor/3d-force-graph.min.js` (pinned UMD build, three bundled)
   - Graph view: 3D force universe on WebGL. Similarity links come from stored MiniLM embeddings (mutual top-6, cosine floor 0.35); real edges always render. Communities via weighted label propagation colour the clusters. Type filters and neighbourhood focus use node/link visibility (no relayout). Positions persist across the 5s poll. Click selects, double-click 2-hop focus, orbit/zoom/pinch, hover label, 5s live poll. Search box.
-  - Detail popup: floating panel slides in from the right on node select (graph stays centered underneath); Ã- closes, Esc deselects, hamburger pins panel open; recents strip (localStorage) over the graph for fast hopping.
+  - Detail popup: floating panel slides in from the right on node select (graph stays centered underneath); - closes, Esc deselects, hamburger pins panel open; recents strip (localStorage) over the graph for fast hopping.
   - Notes panel: notes for selected node; form to add note (text + tags + model); notes shown timeline-style.
   - Top bar: search input, node-type filter checkboxes, add-node button, backup button, stats button.
 - **client/** - CLI wrapper. `client/memHub.ps1` (PowerShell 5.1 compatible) and `client/README.md`.
@@ -62,38 +62,47 @@ its release binary exists.
   (parallel repulsion preserves per-node summation order) and `/api/layout`
   serves the previous map with `status: "stale"` until the new one lands.
 
-## API contract (exact paths & payloads -å¬ç€ agents: DO NOT DEVIATE)
+## API contract (exact paths & payloads - any agent:: DO NOT DEVIATE)
 
 Base: `http://127.0.0.1:4777`. All responses JSON. CORS: `Access-Control-Allow-Origin: *`, handle OPTIONS with 204.
 
 External consumers (do NOT remove endpoints these use):
-- `ai-harness` (C:\Users\Allen\not-hentai\ai-harness, src/memHub.rs): `GET /api/health`, `POST /api/node` (expects idempotent upsert, reads `node.id`), `GET /api/query/:id?hops=2` (reads `center` + `subgraph.nodes[].{id,label,type}`), `GET /api/notes?parent=` (reads `notes[].{id,text,model,createdAt}`), `POST /api/notes`, `GET /api/search?q&limit` (reads `results[].{id,label,type,score}`), `POST /api/sessions`, `DELETE /api/notes/:id`, `DELETE /api/node/:id`. Its web dashboard fetches `GET /api/graph` from the browser (needs the CORS wildcard).
+- A reference harness (`src/memHub.rs` in an MCP client): `GET /api/health`, `POST /api/node` (expects idempotent upsert, reads `node.id`), `GET /api/query/:id?hops=2` (reads `center` + `subgraph.nodes[].{id,label,type}`), `GET /api/notes?parent=` (reads `notes[].{id,text,model,createdAt}`), `POST /api/notes`, `GET /api/search?q&limit` (reads `results[].{id,label,type,score}`), `POST /api/sessions`, `DELETE /api/notes/:id`, `DELETE /api/node/:id`. Its web dashboard fetches `GET /api/graph` from the browser (needs the CORS wildcard).
 
-- `GET /api/health` â†’ `{ ok: true, version, counts: { nodes, edges, notes, sessions } }`
-- `GET /api/graph` â†’ `{ nodes: [Node], edges: [Edge], notes: [Note], embedRev }` (full graph + notes for the 3D UI; nodes are stripped of `embedding`; `embedRev` changes whenever any vector changes)
-- `GET /api/embeddings` â†’ `{ status: { status, model, dim, error }, rev, dim, vectors: { [nodeId]: [384 floats] } }` (only nodes with vectors; when the engine is ready, missing/stale nodes are refreshed in the background)
-- `GET /api/embed/status` â†’ `{ status: loading|ready|failed, model, dim, error }`
-- `GET /api/stats` â†’ `{ nodes, edges, notes, byType: {project: n, ...}, topConnected: [ {id, label, type, degree} x10 ] }`
-- `GET /api/layout` â†’ `{ rev, status: ready|stale, hash, positions: { [nodeId]: [x,y,z] }, links: [ {source,target,w,real?,sim?} ] }` - deterministic 3D context map (see DESIGN). hash = sha1 over node ids + vector hashes + union graph; same data -> same coordinates, always. `status: stale` means the hash changed after the stored layout was computed (or a >400-node background recompute is inflight) and the served positions/links are the previous snapshot; re-poll handles it. The union graph mirrors the browser: real edges (`real:1`, `w` = edge weight or 1) + mutual top-6 cosine similarity links (â‰¥ 0.35, `sim` = cosine) over cached MiniLM vectors, pair-deduped, real edge wins.
-- `GET /api/node/:id` â†’ `{ node, edges: [edges involving id], neighbors: [Node], notes: [Note], origin }` - id must be URL-encoded by caller. `origin` = provenance (where the node's context came from): `{ models: [ { model, notes } ], sessions: [ { id, model, agent, startedAt, notes } ] }`, derived from attached notes' `model`/`session` fields, notes-count desc then name asc.
-- `POST /api/node` body `{ type, label, meta? }` â†’ `{ node }` (id derived deterministically; upsert: existing id updates label; `meta` is replaced ONLY when a non-empty object is provided - omitted or `{}` keeps the existing meta; createdAt preserved; `type` must be one of project|file|concept|person|decision|session|note, else 400)
-- `DELETE /api/node/:id` â†’ `{ deleted: true }`, 404 `{error}` if missing (also removes incident edges and detaches notes)
-- `POST /api/edge` body `{ source, target, type?, weight? }` â†’ `{ edge }` (both nodes must exist or are auto-created as type `concept` by re-slugging the id; edge id derived `edge:${source}::${target}::${type}`, `type` defaults to `related`; upsert)
-- `DELETE /api/edge/:id` (id = The same derivation, URL-encoded) â†’ `{ deleted: true }` - idempotent, 200 even if id never existed
-- `POST /api/notes` body `{ text, parent?, tags?, model?, session? }` â†’ `{ note }` (parent may be a node id, or omitted; non-array `tags` silently becomes `[]`)
-- `GET /api/notes?parent=<id>&q=<text>&tag=<t>` â†’ `{ notes: [Note] }` (filters optional, combinable)
-- `DELETE /api/notes/:id` â†’ `{ deleted: true }` - idempotent, 200 even if id never existed
-- `POST /api/sessions` body `{ model, agent?, summary? }` â†’ `{ session }` (id: `session:<model>-<timestamp>`; also creates a `session` node whose label is the session id â†’ node id `session:session-<model>-<timestamp>`; no session edges; logged as `session.create`)
+- `GET /api/health` → `{ ok: true, version, counts: { nodes, edges, notes, sessions } }`
+- `GET /api/graph` → `{ nodes: [Node], edges: [Edge], notes: [Note], embedRev }` (full graph + notes for the 3D UI; nodes are stripped of `embedding`; `embedRev` changes whenever any vector changes)
+- `GET /api/embeddings` → `{ status: { status, model, dim, error }, rev, dim, vectors: { [nodeId]: [384 floats] } }` (only nodes with vectors; when the engine is ready, missing/stale nodes are refreshed in the background)
+- `GET /api/embed/status` → `{ status: loading|ready|failed, model, dim, error }`
+- `GET /api/stats` → `{ nodes, edges, notes, byType: {project: n, ...}, topConnected: [ {id, label, type, degree} x10 ] }`
+- `GET /api/layout` → `{ rev, status: ready|stale, hash, positions: { [nodeId]: [x,y,z] }, links: [ {source,target,w,real?,sim?} ] }` - deterministic 3D context map (see DESIGN). hash = sha1 over node ids + vector hashes + union graph; same data -> same coordinates, always. `status: stale` means the hash changed after the stored layout was computed (or a >400-node background recompute is inflight) and the served positions/links are the previous snapshot; re-poll handles it. The union graph mirrors the browser: real edges (`real:1`, `w` = edge weight or 1) + mutual top-6 cosine similarity links (≥ 0.35, `sim` = cosine) over cached MiniLM vectors, pair-deduped, real edge wins.
+- `GET /api/node/:id` → `{ node, edges: [edges involving id], neighbors: [Node], notes: [Note], origin }` - id must be URL-encoded by caller. `origin` = provenance (where the node's context came from): `{ models: [ { model, notes } ], sessions: [ { id, model, agent, startedAt, notes } ] }`, derived from attached notes' `model`/`session` fields, notes-count desc then name asc.
+- `POST /api/node` body `{ type, label, meta? }` → `{ node }` (id derived deterministically; upsert: existing id updates label; `meta` is replaced ONLY when a non-empty object is provided - omitted or `{}` keeps the existing meta; createdAt preserved; `type` must be one of project|file|concept|person|decision|session|note, else 400)
+- `DELETE /api/node/:id` → `{ deleted: true }`, 404 `{error}` if missing (also removes incident edges and detaches notes)
+- `POST /api/edge` body `{ source, target, type?, weight? }` → `{ edge }` (both nodes must exist or are auto-created as type `concept` by re-slugging the id; edge id derived `edge:${source}::${target}::${type}`, `type` defaults to `related`; upsert)
+- `DELETE /api/edge/:id` (id = The same derivation, URL-encoded) → `{ deleted: true }` - idempotent, 200 even if id never existed
+- `POST /api/notes` body `{ text, parent?, tags?, model?, session? }` → `{ note }` (parent may be a node id, or omitted; non-array `tags` silently becomes `[]`)
+- `GET /api/notes?parent=<id>&q=<text>&tag=<t>` → `{ notes: [Note] }` (filters optional, combinable)
+- `DELETE /api/notes/:id` → `{ deleted: true }` - idempotent, 200 even if id never existed
+- `POST /api/sessions` body `{ model, agent?, summary? }` → `{ session }` (id: `session:<model>-<timestamp>`; also creates a `session` node whose label is the session id → node id `session:session-<model>-<timestamp>`; no session edges; logged as `session.create`)
 - `GET /api/recall?q=<query>&limit=10&session=<id>` → when `budget` is ABSENT: `{ mode, results: [ {id,label,type,score} ] }` (unchanged, ranking only). When `budget=<tokens>` (200-100000) is PRESENT: `{ mode, ranking, nodes: [ { node, notes: [ {text,tags,model,createdAt} ], neighbors: [ {id,label} ] } ], tokens: { used, notesDropped, dupesDropped, nodesDropped, full, saved, savedPct } }` - ranked results assembled into a token-budgeted context payload (see "Token budget" below). `session` (optional) tags the call in the token-savings ledger; `tokens.full`/`saved`/`savedPct` compare the spend to what an un-budgeted recall of the same hits would have shipped.
-- `GET /api/search?q=<query>&limit=10` â†’ `{ results: [ {id, label, type, score} ] }` - token match on label, meta, and attached-note text; score tiers: label word exact +100 / prefix +80 / substring +60, meta word +20, note-hit +40 first / +10 extra, degree +1, recency +10/+5, full-label exact +1000. Coercions: `limit` parsed as int (â‰¥1, default 10, no max); empty/whitespace `q` â†’ `[]`.
-- `GET /api/query/:id?hops=2` â†’ `{ center, subgraph: { nodes: [Node], edges: [Edge] } }` - BFS neighborhood. `hops` clamped to 1-5; missing/invalid â†’ 2.
-- `POST /api/backup` â†’ `{ ok, file: "<ABSOLUTE path to server/data/backup-<ISO>.json>" }` (full copy, NOT debounced, writes immediately)
-- `GET /api/log?limit=50` â†’ `{ log: [...] }` (capped at 500 entries, oldest evicted)
-- `GET /api/tokens` â†’ `{ all: { calls, used, saved }, sessions: { <id>: { calls, used, saved, lastAt } } }` - token-savings ledger, recorded only by budgeted recall calls (HTTP `?session=` / MCP `session` arg; bucket defaults to `mcp`/`default` when absent). Persisted in store.json, survives restarts. Web UI renders it as the savings bar.
+- `GET /api/search?q=<query>&limit=10` → `{ results: [ {id, label, type, score} ] }` - token match on label, meta, and attached-note text; score tiers: label word exact +100 / prefix +80 / substring +60, meta word +20, note-hit +40 first / +10 extra, degree +1, recency +10/+5, full-label exact +1000. Coercions: `limit` parsed as int (≥1, default 10, no max); empty/whitespace `q` → `[]`.
+- `GET /api/query/:id?hops=2` → `{ center, subgraph: { nodes: [Node], edges: [Edge] } }` - BFS neighborhood. `hops` clamped to 1-5; missing/invalid → 2.
+- `POST /api/backup` → `{ ok, file: "<ABSOLUTE path to server/data/backup-<ISO>.json>" }` (full copy, NOT debounced, writes immediately)
+- `GET /api/log?limit=50` → `{ log: [...] }` (capped at 500 entries, oldest evicted)
+- `GET /api/tokens` → `{ all: { calls, used, saved }, sessions: { <id>: { calls, used, saved, lastAt } } }` - token-savings ledger, recorded only by budgeted recall calls (HTTP `?session=` / MCP `session` arg; bucket defaults to `mcp`/`default` when absent). Persisted in store.json, survives restarts. Web UI renders it as the savings bar.
+- `GET /api/god?limit=10` → `{ godNodes: [ { id, label, type, score, degree } ] }` - confidence-weighted degree; structural edges (`defines`, `imports`, `calls`) count 1.5x.
+- `GET /api/communities?limit=50` → `{ communities: [ { id, label, size, cohesion, anchor, members } ] }` - deterministic greedy-modularity partition (no seed). `members` is a 20-node sample; `anchor` is the highest-degree member.
+- `GET /api/surprising?limit=10` → `{ surprising: [ { source, target, sourceLabel, targetLabel, type, confidence, communities, score } ] }` - cross-community bridges, ranked so low-degree endpoints win.
+- `GET /api/cycles?limit=10` → `{ cycles: [ { hops, nodes: [ {id,label,type} ] } ] }` - back edges over import/call/depends-on edges.
+- `GET /api/path?from=<id>&to=<id>` → `{ from, to, hops, confidence, path: [ {id,label,type} ], edges: [ {source,target,type,weight,confidence} ] }` - `a`/`b` accepted as aliases. `confidence` is the weakest hop. 404 when an endpoint is unknown; `{ error: "no path" }` when disconnected.
+- `GET /api/explain?id=<id>` → node type, meta, degree, community `{ id, key, size }`, note count, `edgeTypes`, `neighbors` (15 strongest with direction and confidence). Ids and exact labels both resolve; 404 when unknown.
+- `GET /api/scope?q=<text>&hops=1&limit=5` → `{ mode, hits, nodes, edges }` - ranked hits plus a bounded BFS subgraph (`hops` 0-2, at most 60 nodes).
+- `GET /api/export?format=json|html|svg|graphml|cypher|wiki|obsidian` → `json` default: `{ nodes, edges, notes, communities, godNodes }`; `html`/`svg`/`graphml`/`cypher` return the file body with the matching content type; `wiki`/`obsidian` return `{ "<file>.md": "<markdown>" }`. Deterministic: same store, same bytes.
+- Edges accept an optional `meta` object. `meta.confidence` is `EXTRACTED` (literal in the source or explicitly stored) or `INFERRED` (heuristic, e.g. word-usage links); absent means `EXTRACTED`.
 
 ## MCP contract (tools exposed by server/src/mcp.js)
 
-MCP protocol: JSON-RPC 2.0 over stdio, newline-delimited JSON. Respond to `initialize` with `protocolVersion: "2024-11-05"`, `capabilities: { tools: {} }`. Respond to `tools/list`, `tools/call` (params `{name, arguments}` â†’ `{ content: [{type:"text", text:"<json-stringified>"}] }`). Respond with JSON-RPC error `-32601` for unknown method, `-32700` for parse errors, `-32600` for non-object request bodies. Tool errors return a normal result with `isError: true`. Notifications (no `id` field) get NO response.
+MCP protocol: JSON-RPC 2.0 over stdio, newline-delimited JSON. Respond to `initialize` with `protocolVersion: "2024-11-05"`, `capabilities: { tools: {} }`. Respond to `tools/list`, `tools/call` (params `{name, arguments}` → `{ content: [{type:"text", text:"<json-stringified>"}] }`). Respond with JSON-RPC error `-32601` for unknown method, `-32700` for parse errors, `-32600` for non-object request bodies. Tool errors return a normal result with `isError: true`. Notifications (no `id` field) get NO response.
 
 Every tool accepts an optional `graph` string argument (see "Multi-graph
 isolation"). `memhub_graphs` takes no arguments and returns the graph registry
@@ -111,8 +120,14 @@ Tools (thin wrappers over store/graph - each returns the same JSON as the REST c
 9. `memhub_list_notes` args `{ parent?: string, q?: string, tag?: string }`
 10. `memhub_backup` args `{}` (or `{graph}`)
 11. `memhub_graphs` args `{}` - list isolated graphs and the cumulative view.
+12. `memhub_god_nodes` args `{ limit?: number }`
+13. `memhub_communities` args `{ limit?: number }`
+14. `memhub_path` args `{ from: string, to: string }`
+15. `memhub_explain` args `{ id: string }`
+16. `memhub_analyze` args `{ god?: number, communities?: number, cycles?: number, surprising?: number }` - hubs, partition, cycles, bridges in one call.
+17. `memhub_export` args `{ format?: string }` - returns `{ format, contentType, body }`; bodies over 200 KB return `{ truncated: true, bytes, hint }` instead.
 
-The MCP server imports store/graph DIRECTLY (same process, no HTTP needed) - so it works even if the web server isn't running.
+The MCP server imports store/graph DIRECTLY (same process, no HTTP needed) - so it works even if the web server isn't running. New-analysis tools are pure functions over the store, so they work with either HTTP engine.
 
 ## Style rules
 - Core stays dependency-free (Node built-ins). The only runtime dependency is `@xenova/transformers`, used solely by the optional embedding layer in `server/src/embed.js`. No build step. No frameworks. No TypeScript. Node 24 (>=22.12) / modern browsers only, so ES2024 is fine.

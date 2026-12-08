@@ -208,8 +208,9 @@ fn call_tool(mgr: &Arc<Manager>, params: &Value) -> Result<Value, String> {
                 .ok_or_else(|| "missing required argument: target".to_string())?;
             let kind = args.get("type").and_then(|v| v.as_str());
             let weight = args.get("weight").and_then(|v| v.as_f64());
+            let meta = args.get("meta").cloned();
             let edge = mgr
-                .write(&key, |g| Ok(g.upsert_edge(source, target, kind, weight)))
+                .write(&key, |g| Ok(g.upsert_edge(source, target, kind, weight, meta)))
                 .map_err(|e| e.message)?;
             Ok(serde_json::to_value(edge).unwrap_or(Value::Null))
         }

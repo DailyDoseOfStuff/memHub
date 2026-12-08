@@ -51,16 +51,9 @@ const SKIP_DIRS = new Set([
   '.dart_tool', '.gradle', 'public', 'static',
 ]);
 
-// Projects whose graph node has no meta.path (or lives outside not-hentai):
-// resolve by hand here, keyed by project node id.
-const PATH_OVERRIDES = {
-  'project:tft-overlay': 'C:\\Users\\Allen\\TFT-overlay',
-  'project:opencode-discord-bot': 'C:\\Users\\Allen\\not-hentai\\Experiments\\opencode-discord-bot',
-};
-// Extra projects not yet in the graph at all: create them.
-const EXTRA_PROJECTS = [
-  { id: 'project:opencode-server', label: 'opencode-server', path: 'C:\\Users\\Allen\\projects\\opencode-server' },
-];
+// Imported tree root (optional): when set, file node ids are relative to it,
+// so one filesystem tree keeps stable ids across projects.
+const TREE_ROOT = (process.env.MEMHUB_TREE_ROOT || '').replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
 
 // Identifiers too generic to be a meaningful variable node.
 const STOP_VARS = new Set([
@@ -185,6 +178,84 @@ function extractSymbols(text, ext) {
   return [...fns, ...vars];
 }
 
+// ---- imports (cross-file) ---------------------------------------------------
+// Extract module specifiers per language. Only resolvable, project-local
+// targets become edges; package imports are left to the package manager.
+function extractImports(text, ext, abs) {
+  const out = [];
+  const push = (spec) => {
+    if (!spec || out.includes(spec)) return;
+    out.push(spec);
+  };
+  if (ext === '.py') {
+    for (const L of text.split(/\r?\n/)) {
+      let m = L.match(/^\s*from\s+([.\w]+)\s+import\b/);
+      if (m && m[1].startsWith('.')) push(m[1]);
+      m = L.match(/^\s*from\s+([.\w]+)\s+import\b/);
+      if (m && !m[1].startsWith('.')) {
+        // absolute module: only follow when it maps to a sibling file
+        push(m[1].replace(/\./g, '/'));
+      }
+    }
+    return out;
+  }
+  if (ext === '.rs') {
+    for (const L of text.split(/\r?\n/)) {
+      const m = L.match(/^\s*(?:pub\s+)?mod\s+([A-Za-z_]\w*)\s*;/);
+      if (m) push(`./${m[1]}`);
+    }
+    return out;
+  }
+  if (ext === '.swift') return out; // module imports are not file edges
+  // JS/TS: static imports, re-exports, require and dynamic import
+  const patterns = [
+    /(?:^|\n)\s*(?:import|export)\s+(?:[^'";]*?\s+from\s+)?['"]([^'"]+)['"]/g,
+    /\brequire\(\s*['"]([^'"]+)['"]\s*\)/g,
+    /\bimport\(\s*['"]([^'"]+)['"]\s*\)/g,
+  ];
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(text))) push(m[1]);
+  }
+  return out;
+}
+
+const JS_EXTS = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.json'];
+const PY_EXTS = ['.py'];
+
+// Turn a specifier into an existing absolute file, or null. Bare packages are
+// intentionally ignored: they are not part of this repository's graph.
+function resolveImport(fromAbs, spec, ext) {
+  if (!spec || typeof spec !== 'string') return null;
+  let base;
+  if (spec.startsWith('.')) {
+    if (ext === '.py') {
+      const dots = (spec.match(/^\.+/) || [''])[0].length;
+      const rest = spec.slice(dots).replace(/\./g, '/');
+      base = path.resolve(path.dirname(fromAbs), '../'.repeat(Math.max(0, dots - 1)) + rest);
+    } else {
+      base = path.resolve(path.dirname(fromAbs), spec);
+    }
+  } else if (ext === '.py') {
+    base = path.resolve(path.dirname(fromAbs), spec);
+  } else if (ext === '.rs') {
+    base = path.resolve(path.dirname(fromAbs), spec);
+  } else {
+    return null;
+  }
+  const exts = ext === '.py' ? PY_EXTS : ext === '.rs' ? ['.rs'] : JS_EXTS;
+  const candidates = [base];
+  for (const e of exts) candidates.push(base + e);
+  for (const e of exts) candidates.push(path.join(base, 'index' + e));
+  candidates.push(path.join(base, 'mod.rs'));
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    } catch { /* unreadable path: skip */ }
+  }
+  return null;
+}
+
 // word -> occurrence count for one file (token-level: respects boundaries)
 function wordCounts(text) {
   const counts = new Map();
@@ -212,27 +283,16 @@ function wordCounts(text) {
     projects.push({ id, label, dir });
   } else {
     for (const p of projectNodes) {
-      let dir = p.meta && p.meta.path;
-      if (PATH_OVERRIDES[p.id]) dir = PATH_OVERRIDES[p.id];
+      const dir = p.meta && p.meta.path;
       if (!dir || !fs.existsSync(dir)) continue;
       projects.push({ id: p.id, label: p.label, dir });
-    }
-    for (const ep of EXTRA_PROJECTS) {
-      if (projectNodes.some((p) => p.id === ep.id)) {
-        const existing = projects.find((p) => p.id === ep.id);
-        if (existing) continue;
-      }
-      if (fs.existsSync(ep.path)) {
-        if (!DRY) await api('POST', '/api/node', { type: 'project', label: ep.label, meta: { path: ep.path } });
-        projects.push({ id: ep.id, label: ep.label, dir: ep.path });
-      }
     }
   }
   const filtered = ONLY ? projects.filter((p) => p.id === `project:${ONLY}` || p.label.toLowerCase() === ONLY.toLowerCase()) : projects;
   if (ONLY && !filtered.length) { console.error(`--only ${ONLY}: no matching project with a valid path`); process.exit(1); }
   console.log(`projects: ${filtered.length}${DRY ? ' (dry run)' : ''}`);
 
-  let totals = { files: 0, symbols: 0, defines: 0, usedIn: 0, contains: 0, skippedNoSymbols: 0 };
+  let totals = { files: 0, symbols: 0, defines: 0, usedIn: 0, imports: 0, contains: 0, skippedNoSymbols: 0 };
   const perProject = [];
 
   for (const proj of filtered) {
@@ -244,16 +304,15 @@ function wordCounts(text) {
       const ext = path.extname(f.abs).toLowerCase();
       const symbols = extractSymbols(text, ext);
       if (!symbols.length) continue;
-      scanned.push({ ...f, symbols, counts: wordCounts(text), size: text.length });
+      scanned.push({ ...f, symbols, imports: extractImports(text, ext, f.abs), counts: wordCounts(text), size: text.length });
     }
     totals.files += scanned.length;
 
-    // file node id contract: file:<not-hentai-relative-lowercase-path>, else
-    // project-rooted for projects outside not-hentai. Unique per project.
-    const NOT_HENTAI = 'c:\\users\\allen\\not-hentai\\';
+    // File node id: <tree-root-relative-lowercase-path> when MEMHUB_TREE_ROOT
+    // is set, else <project-slug>/<project-relative-path>. Unique per project.
     const fileLabel = (f) => {
       const absLower = f.abs.toLowerCase().replace(/\\/g, '/');
-      if (absLower.startsWith('c:/users/allen/not-hentai/')) return absLower.slice('c:/users/allen/not-hentai/'.length);
+      if (TREE_ROOT && absLower.startsWith(TREE_ROOT + '/')) return absLower.slice(TREE_ROOT.length + 1);
       return `${proj.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}/${f.rel.replace(/\\/g, '/').toLowerCase()}`;
     };
 
@@ -282,7 +341,7 @@ function wordCounts(text) {
           label: s.name,
           meta: { file: f.abs, project: proj.id, kind: s.kind, line: s.line, defined_in: f.rel },
         });
-        await api('POST', '/api/edge', { source: f.nodeId, target: up.node.id, type: 'defines', weight: 3 });
+        await api('POST', '/api/edge', { source: f.nodeId, target: up.node.id, type: 'defines', weight: 3, meta: { confidence: 'EXTRACTED', line: s.line } });
         totals.symbols++;
         totals.defines++;
       }
@@ -302,9 +361,28 @@ function wordCounts(text) {
         const sid = `${type}:${f.abs.toLowerCase().replace(/\\/g, '/')}::${s.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')}`;
         for (const h of hits.slice(0, MAX_USED_IN)) {
           const w = 1 + Math.min(2, h.c / 10);
-          await api('POST', '/api/edge', { source: sid, target: h.file.nodeId, type: 'used-in', weight: Math.round(w * 100) / 100 });
+          await api('POST', '/api/edge', { source: sid, target: h.file.nodeId, type: 'used-in', weight: Math.round(w * 100) / 100, meta: { confidence: 'INFERRED', hits: h.c } });
           totals.usedIn++;
         }
+      }
+    }
+
+    // 4) imports edges: file -> file, resolved literal specifier (EXTRACTED)
+    const byAbs = new Map(scanned.map((f) => [f.abs.toLowerCase(), f]));
+    for (const f of scanned) {
+      const ext = path.extname(f.abs).toLowerCase();
+      for (const spec of f.imports || []) {
+        const target = resolveImport(f.abs, spec, ext);
+        const dest = target ? byAbs.get(target.toLowerCase()) : null;
+        if (!dest || dest === f) continue;
+        await api('POST', '/api/edge', {
+          source: f.nodeId,
+          target: dest.nodeId,
+          type: 'imports',
+          weight: 2,
+          meta: { confidence: 'EXTRACTED', specifier: spec },
+        });
+        totals.imports = (totals.imports || 0) + 1;
       }
     }
 
@@ -342,14 +420,13 @@ async function verify() {
     if (!(n.meta && n.meta.project)) { noProject++; if (noProject <= 3) console.log(`  no project meta: ${n.id}`); }
   }
   console.log(`  dangling edges: ${bad}, symbols without defines: ${noDefines}, symbols without project meta: ${noProject}`);
-  // 3) spot check: memhub upsertNode is real and used elsewhere
-  const spot = nodes.get('function:c:/users/allen/not-hentai/memhub/server/src/store.js::upsertnode');
-  if (spot) {
-    const used = g.edges.filter((e) => e.source === spot.id && e.type === 'used-in');
-    console.log(`  spot check upsertNode: exists, ${used.length} used-in edges (expect >= 1: mcp.js/api.js call it)`);
-    if (!used.length) { console.log('  SPOT CHECK FAIL: no used-in edges'); bad++; }
+  // 3) spot check: at least one function symbol has a used-in edge
+  const fnIds = new Set(g.nodes.filter((n) => n.type === 'function').map((n) => n.id));
+  const usedIn = g.edges.filter((e) => e.type === 'used-in' && fnIds.has(e.source)).length;
+  if (usedIn > 0) {
+    console.log(`  spot check used-in: ${usedIn} function usage edge(s)`);
   } else {
-    console.log('  SPOT CHECK FAIL: upsertNode node missing');
+    console.log('  SPOT CHECK FAIL: no function has a used-in edge');
     bad++;
   }
   // 4) counts sane

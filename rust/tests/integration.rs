@@ -80,9 +80,9 @@ fn layout_is_deterministic_across_recomputes() {
     let a = add_node(&mgr, "default", "Auth module");
     let b = add_node(&mgr, "default", "Token refresh");
     mgr.write("default", |g| {
-        g.upsert_edge(&p, &a, Some("related"), Some(1.0));
-        g.upsert_edge(&p, &b, Some("related"), Some(1.0));
-        g.upsert_edge(&a, &b, Some("related"), Some(1.0));
+        g.upsert_edge(&p, &a, Some("related"), Some(1.0), None);
+        g.upsert_edge(&p, &b, Some("related"), Some(1.0), None);
+        g.upsert_edge(&a, &b, Some("related"), Some(1.0), None);
         Ok(())
     })
     .expect("edges");

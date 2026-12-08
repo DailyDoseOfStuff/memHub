@@ -18,13 +18,20 @@ const golden = require('./golden.json');
 const K = 5;
 const MIN_RECALL = 0.95;
 
+// Golden expectations are node-id substrings (string or array), so the same
+// set works whether a project was imported tree-relative or project-rooted.
+function matches(id, want) {
+  const wants = Array.isArray(want) ? want : [want];
+  return wants.some((w) => String(id).includes(w));
+}
+
 async function rankQueries(ranker) {
   let hits = 0;
   let mrr = 0;
   const misses = [];
   for (const g of golden) {
     const res = await ranker(g.q);
-    const rank = res.findIndex((r) => r.id === g.expect);
+    const rank = res.findIndex((r) => matches(r.id, g.expect));
     if (rank >= 0 && rank < K) {
       hits++;
       mrr += 1 / (rank + 1);

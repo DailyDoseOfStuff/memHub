@@ -50,6 +50,22 @@ Write one handoff note when work leaves anything unfinished:
 memhub_save_note { text: "<what is done><what is next><landmines>", parent: "project:<slug>", tags: ["handoff"], model: "claude-opus-4-6" }
 ```
 
+## Understanding structure: analyze before reading files
+
+When the question is about architecture ("how does X connect", "what depends on
+this", "where should I start"), use the structural tools before opening files:
+
+```
+memhub_analyze { god: 10, communities: 10 }        # hubs + subsystems + cycles
+memhub_path { from: "project:myapp", to: "file:src/store.js" }
+memhub_explain { id: "function:…::upsertnode" }
+memhub_communities { limit: 20 }
+```
+
+`EXTRACTED` edges come from the source (imports, definitions); `INFERRED` edges
+are heuristic (word usage). `memhub_export` writes json/html/svg/graphml/cypher,
+a markdown wiki or an Obsidian vault.
+
 ## Do not
 
 - Do not dump chat logs or whole file contents into notes. Notes are distilled decisions, summaries, state — not transcripts.

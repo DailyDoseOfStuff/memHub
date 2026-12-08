@@ -1,6 +1,6 @@
 {
   "name": "memhub",
-  "version": "1.3.0",
+  "version": "2.1.0",
   "description": "Cross-model memory and knowledge-graph hub: MCP tools + 3D context universe. Zero build step, local-only.",
   "author": {
     "name": "DailyDoseOfStuff"

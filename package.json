@@ -1,6 +1,6 @@
 {
   "name": "@dailydoseofstuff/memhub",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Cross-model memory and knowledge-graph hub for AI coding agents. Local web UI + MCP server, zero dependencies.",
   "license": "Apache-2.0",
   "type": "commonjs",

@@ -64,7 +64,7 @@ Alternative: declare it in `.mcp.json` (project scope):
   "mcpServers": {
     "memHub": {
       "command": "node",
-      "args": ["C:\\Users\\Allen\\not-hentai\\memHub\\server\\src\\mcp.js"]
+      "args": ["<path-to-memhub>\\server\\src\\mcp.js"]
     }
   }
 }
@@ -79,7 +79,7 @@ In `opencode.json`:
   "mcp": {
     "memHub": {
       "type": "local",
-      "command": ["node", "C:\\Users\\Allen\\not-hentai\\memHub\\server\\src\\mcp.js"]
+      "command": ["node", "<path-to-memhub>\\server\\src\\mcp.js"]
     }
   }
 }
@@ -96,7 +96,7 @@ In `~/.cursor/mcp.json` (standard `mcpServers` shape):
   "mcpServers": {
     "memHub": {
       "command": "node",
-      "args": ["C:\\Users\\Allen\\not-hentai\\memHub\\server\\src\\mcp.js"]
+      "args": ["<path-to-memhub>\\server\\src\\mcp.js"]
     }
   }
 }
@@ -111,7 +111,7 @@ In `~/.gemini/antigravity-ide/mcp_config.json` (standard `mcpServers` shape):
   "mcpServers": {
     "memhub": {
       "command": "node",
-      "args": ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+      "args": ["<path-to-memhub>\\server\\src\\mcp.js"]
     }
   }
 }
@@ -129,7 +129,7 @@ In `~/.gemini/settings.json`:
   "mcpServers": {
     "memhub": {
       "command": "node",
-      "args": ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+      "args": ["<path-to-memhub>\\server\\src\\mcp.js"]
     }
   }
 }
@@ -144,7 +144,7 @@ In `%APPDATA%\Claude\claude_desktop_config.json`:
   "mcpServers": {
     "memhub": {
       "command": "node",
-      "args": ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+      "args": ["<path-to-memhub>\\server\\src\\mcp.js"]
     }
   }
 }
@@ -160,7 +160,7 @@ In `%APPDATA%\Code\User\mcp.json` (VS Code's MCP shape - `servers`, not `mcpServ
     "memhub": {
       "transport": "stdio",
       "command": "node",
-      "args": ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+      "args": ["<path-to-memhub>\\server\\src\\mcp.js"]
     }
   }
 }
@@ -173,7 +173,7 @@ In `~/.codex/config.toml` (TOML, not JSON):
 ```toml
 [mcp_servers.memhub]
 command = "node"
-args = ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+args = ["<path-to-memhub>\\server\\src\\mcp.js"]
 ```
 
 ## GitHub Copilot CLI
@@ -185,7 +185,7 @@ In `~/.copilot/config.json`:
   "mcpServers": {
     "memhub": {
       "command": "node",
-      "args": ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+      "args": ["<path-to-memhub>\\server\\src\\mcp.js"]
     }
   }
 }
@@ -200,7 +200,7 @@ Any MCP client that configures stdio servers with the standard `mcpServers` shap
   "mcpServers": {
     "memhub": {
       "command": "node",
-      "args": ["C:\\path\\to\\memHub\\server\\src\\mcp.js"]
+      "args": ["<path-to-memhub>\\server\\src\\mcp.js"]
     }
   }
 }

@@ -247,9 +247,10 @@ impl App {
             let target = require_str(body, "target")?;
             let kind = body.get("type").and_then(|v| v.as_str());
             let weight = body.get("weight").and_then(|v| v.as_f64());
+            let meta = body.get("meta").cloned();
             let edge = self
                 .mgr
-                .write(graph_key, |g| Ok(g.upsert_edge(source, target, kind, weight)))?;
+                .write(graph_key, |g| Ok(g.upsert_edge(source, target, kind, weight, meta)))?;
             return Ok((200, json!({ "edge": edge })));
         }
 

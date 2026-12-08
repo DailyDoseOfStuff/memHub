@@ -4,12 +4,17 @@ Cross-model memory and knowledge-graph hub for AI coding agents. One shared brai
 for Claude Code, Claude Desktop, opencode, Codex, Gemini CLI, Antigravity, Cursor,
 VS Code / Copilot, Copilot CLI, or any MCP client - with a 3D interactive universe
 web UI - everything local. Core is dependency-free; the semantic layer adds one
-optional local embedding package. Apache-2.0. v2.0.
+optional local embedding package. Apache-2.0. v2.1.
+
+v2.1 adds **graph intelligence**: hubs, deterministic communities, surprising
+links, import cycles, paths, per-node explain, scoped queries, and exports
+(html/svg/graphml/cypher/wiki/Obsidian). See [CHANGELOG.md](CHANGELOG.md).
 
 v2.0 adds a **Rust engine** (`rust/`) with isolated per-project graphs and a
 read-only cumulative graph. The JS server stays as the reference and fallback;
-when `rust/target/release/memhubd` exists, `memhub serve` and `memhub mcp`
-delegate to it automatically (`MEMHUB_ENGINE=node` forces JS).
+when `rust/target/release/memhubd` exists, `memhub serve` delegates to it
+automatically (`MEMHUB_ENGINE=node` forces JS). MCP stays on the JS
+implementation so the graph-intelligence tools work with either engine.
 
 v1.3 adds a **code knowledge graph**: the importer walks your source trees and
 turns every function and module-level variable into a first-class node wired to
@@ -92,7 +97,7 @@ Same `npm start` behavior, but isolated: web UI + API + embedding model run in o
 **Setup**
 
 ```powershell
-cd C:\Users\Allen\not-hentai\memhub
+cd <path-to-memhub>
 # stop any host npm start first - the container takes port 4777
 docker compose up -d --build     # first run: builds memhub:latest (~1-2 min)
 docker compose logs -f memhub    # watch
@@ -156,6 +161,10 @@ node tools\codegraph.js <root> --verify-only           # integrity check
 
 - Node ids are path-scoped (`function:c:/.../store.js::upsertnode`) - no
   cross-project name collisions. Idempotent: re-run updates in place.
+- Literal imports (`import`/`require`/Python `from`/Rust `mod`) become typed
+  `imports` edges between file nodes (`EXTRACTED`); word-usage links are
+  `used-in` (`INFERRED`), so the graph tells you what was read from the source
+  and what was inferred.
 - Capped per project (350 files shallow-first, 25 symbols/file, 10 vars/file,
   40 `used-in` edges) so huge trees stay fast; scale a repo down with
   `--max-files` / `--max-symbols`.
@@ -183,24 +192,69 @@ ranking array and final shipped blocks. Tight budgets keep the whole cap
 honest by trimming the hit list (`ranking` in the response reflects exactly
 what shipped) rather than silently overrunning.
 
+## Graph intelligence (hubs, subsystems, paths, exports)
+
+Beyond recall, the graph answers structural questions. The same pure functions
+back the REST API, the MCP tools and the CLI, so every surface returns the same
+answer:
+
+- **God nodes / hubs** - confidence-weighted degree, structural edges
+  (`defines`, `imports`, `calls`) count 1.5x.
+- **Communities** - deterministic greedy-modularity partition (no seed), with
+  size, cohesion and an LLM-free label taken from the community anchor. Tiny
+  fragments fold into their strongest neighbour so the wiki stays readable.
+- **Surprising links** - edges that bridge two communities, ranked so low-degree
+  bridges beat hub noise.
+- **Import cycles** - back-edge search over `imports`/`calls`/`depends-on`.
+- **Path** - shortest connection between two nodes, ending with the weakest-hop
+  confidence (`EXTRACTED` vs `INFERRED`).
+- **Explain** - one node's type, community, degree, edge types and strongest
+  neighbours.
+- **Exports** - `json`, standalone `html`, `svg`, `graphml`, `cypher`,
+  Obsidian vault and a markdown wiki. Deterministic output: same store, same
+  bytes.
+
+```powershell
+memhub analyze                      # hubs + communities + cycles + bridges
+memhub god --limit 20
+memhub communities --limit 50
+memhub path project:myapp concept:auth
+memhub explain store.js
+memhub query "where does recall trim the budget" --hops 1
+memhub export html --out graph.html
+memhub export wiki --out memhub-wiki
+```
+
+`memhub query` / `analyze` / `export` read `store.json` directly, so they work
+whether the JS or Rust engine is serving HTTP.
+
 ## MCP tools (what models get)
 
 | Tool | Args | Purpose |
 |---|---|---|
-| `memHub_recall` | `query, limit?, budget?, session?` | One-call context recall: matched nodes + their notes + neighbours. `budget` (tokens) caps the payload honestly: rank-ordered fair-share fill, near-duplicate notes deduped, compact `label*weight` neighbor rows, truncation marked `...(+N chars)`, and the hit list itself trimmed so ranking + blocks stay inside the cap. `session` groups the call in the token-savings ledger |
-| `memHub_save_note` | `text, parent?, tags?, model?, session?` | Store a memory/fact/decision |
-| `memHub_find_nodes` | `query, limit?` | Search the graph by label/notes |
-| `memHub_get_node` | `id` | Full node: edges, neighbors, notes |
-| `memHub_create_node` | `type, label, meta?` | project/file/function/variable/concept/person/decision/session |
-| `memHub_link_nodes` | `source, target, type?, weight?` | Connect things (auto-creates missing nodes) |
-| `memHub_neighborhood` | `id, hops?` | BFS subgraph around a node |
-| `memHub_stats` | `{}` | Counts + most-connected nodes |
-| `memHub_list_notes` | `parent?, q?, tag?` | Search notes |
-| `memHub_backup` | `{}` | Full backup to `server/data/` |
+| `memhub_recall` | `query, limit?, budget?, session?` | One-call context recall: matched nodes + their notes + neighbours. `budget` (tokens) caps the payload honestly: rank-ordered fair-share fill, near-duplicate notes deduped, compact `label*weight` neighbor rows, truncation marked `...(+N chars)`, and the hit list itself trimmed so ranking + blocks stay inside the cap. `session` groups the call in the token-savings ledger |
+| `memhub_save_note` | `text, parent?, tags?, model?, session?` | Store a memory/fact/decision |
+| `memhub_find_nodes` | `query, limit?` | Search the graph by label/notes |
+| `memhub_get_node` | `id` | Full node: edges, neighbors, notes |
+| `memhub_create_node` | `type, label, meta?` | project/file/function/variable/concept/person/decision/session |
+| `memhub_link_nodes` | `source, target, type?, weight?` | Connect things (auto-creates missing nodes) |
+| `memhub_neighborhood` | `id, hops?` | BFS subgraph around a node |
+| `memhub_stats` | `{}` | Counts + most-connected nodes |
+| `memhub_list_notes` | `parent?, q?, tag?` | Search notes |
+| `memhub_backup` | `{}` | Full backup to `server/data/` |
+| `memhub_god_nodes` | `limit?` | Hubs ranked by confidence-weighted degree |
+| `memhub_communities` | `limit?` | Deterministic subsystems with cohesion |
+| `memhub_path` | `from, to` | Shortest connection + weakest-hop confidence |
+| `memhub_explain` | `id` | Node community, degree, neighbours |
+| `memhub_analyze` | `god?, communities?, cycles?, surprising?` | Full structural report in one call |
+| `memhub_export` | `format?` | json/html/svg/graphml/cypher/wiki/obsidian (large output truncated; use the REST route for the file) |
 
 ## CLI (humans / scripted agents)
 
 ```powershell
+memhub analyze                      # structural report
+memhub path project:myapp concept:auth
+memhub export html --out graph.html
 .\client\memHub.ps1 stats
 .\client\memHub.ps1 notes "Chose SQLite over Postgres" -Model claude-opus-4 -Tags decision
 .\client\memHub.ps1 find "auth"
@@ -209,14 +263,14 @@ what shipped) rather than silently overrunning.
 .\client\memHub.ps1 backup
 ```
 
-## Universal project import (all of not-hentai)
+## Universal project import (a whole folder tree)
 
 `tools/import.js` scans a folder tree and builds the interconnection web:
 
 ```powershell
-node tools\import.js C:\Users\Allen\not-hentai            # full scan, commits
-node tools\import.js C:\Users\Allen\not-hentai --dry-run  # preview
-node tools\import.js <root> --max-files 20                # deeper per-project
+node tools\import.js                    # scan the current directory
+node tools\import.js <root> --dry-run   # preview without writing
+node tools\import.js <root> --max-files 20   # deeper per-project
 ```
 
 - One `project:` node per top-level directory, `meta.path` points at the folder.
@@ -224,19 +278,22 @@ node tools\import.js <root> --max-files 20                # deeper per-project
 - The README head is stored as a `project-importer` note on the project, so embeddings cluster related projects in the 3D universe.
 - Projects sharing >= 3 distinctive summary words get a weighted `related` edge; weaker legacy related edges are pruned on re-run.
 - Idempotent: re-run anytime, updates in place, never duplicates.
+- Set `MEMHUB_TREE_ROOT` to the scanned root to keep `codegraph.js` file ids relative to that tree; otherwise symbol file ids are project-rooted.
 
 ## Rust engine (optional, used automatically when built)
 
 ```powershell
 cargo build --release --manifest-path rust/Cargo.toml
 memhub serve        # delegates to rust/target/release/memhubd
-memhub mcp          # same stdio MCP tools, Rust store + layout
+memhub mcp          # stdio MCP tools (JS; analysis works on either engine)
 memhub graphs       # isolated project graphs + cumulative "*"
 memhub recompute-layout
 ```
 
-- **Same contracts, faster paths.** Both engines implement the REST and MCP
-  surfaces in [CONTRACT.md](CONTRACT.md). Layout math is a line-for-line port
+- **Core parity, shared analysis.** Both engines implement the core REST
+  surface in [CONTRACT.md](CONTRACT.md); MCP stays on the JS implementation so
+  the graph-intelligence tools are available regardless of which engine serves
+  HTTP. Layout math is a line-for-line port
   (mulberry32, SHA-1, 250 iterations, identical link order, libm-free seeding),
   verified bit-identical to `server/src/layout.js` by `npm run test:parity`
   (same store, hash + links + every coordinate compared). Rust also reads
@@ -274,11 +331,17 @@ memhub recompute-layout
 
 ## REST API
 
-Same surface over HTTP (CORS *, local only): see [CONTRACT.md](CONTRACT.md).
+Core surface over HTTP (CORS *, local only): see [CONTRACT.md](CONTRACT.md).
 Highlights: `GET /api/graph`, `GET /api/node/:id`, `POST /api/node`,
 `POST /api/edge`, `POST /api/notes`, `GET /api/notes?q=&tag=`,
 `GET /api/search?q=`, `GET /api/query/:id?hops=2`, `POST /api/backup`,
 `GET /api/log`, `POST /api/sessions`.
+
+Graph intelligence (JS server): `GET /api/analyze`, `GET /api/god?limit=`,
+`GET /api/communities?limit=`, `GET /api/surprising?limit=`,
+`GET /api/cycles?limit=`, `GET /api/path?from=&to=`, `GET /api/explain?id=`,
+`GET /api/scope?q=&hops=1&limit=5`, and
+`GET /api/export?format=json|html|svg|graphml|cypher|wiki|obsidian`.
 
 ## Design notes
 

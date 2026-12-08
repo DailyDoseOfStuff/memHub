@@ -28,8 +28,8 @@ Notes:
 - Layout on 1,200 nodes is synchronous in Rust (775 ms) and returns `ready`.
   Node answers immediately with `status: stale` and needs 5.7 s of polling
   before the map is ready.
-- On the real 9,866-node graph the Rust layout recompute takes about 60 s on a
-  4-core/8-thread i7-1065G7 with all cores busy. It runs off-thread: HTTP and
+- On a real 10,000-node graph the Rust layout recompute takes about 60 s with
+  all cores busy. It runs off-thread: HTTP and
   MCP stay responsive and `/api/layout` serves the previous map with
   `status: "stale"` until the new one is stored. Parallel repulsion keeps the
   per-node summation order, so positions stay bit-identical to the sequential

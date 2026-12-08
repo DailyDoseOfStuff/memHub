@@ -396,14 +396,18 @@ async function main() {
   });
 
   /* ---------- MCP protocol ---------- */
-  await t('MCP: initialize + tools/list (10 tools)', async () => {
+  await t('MCP: initialize + tools/list (16 tools)', async () => {
     const msgs = await mcpProc([
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } },
       { jsonrpc: '2.0', id: 2, method: 'tools/list' },
     ]);
     assert.equal(msgs[0].result.protocolVersion, '2024-11-05');
     assert.equal(msgs[0].result.serverInfo.name, 'memhub');
-    assert.equal(msgs[1].result.tools.length, 10);
+    assert.equal(msgs[1].result.tools.length, 16);
+    const names = msgs[1].result.tools.map((x) => x.name);
+    for (const n of ['memhub_analyze', 'memhub_path', 'memhub_export', 'memhub_communities']) {
+      assert.equal(names.includes(n), true, `missing ${n}`);
+    }
   });
 
   await t('MCP: one-shot save_note flushes to disk', async () => {
@@ -776,6 +780,97 @@ async function main() {
   });
 
   /* ---------- shutdown + persistence ---------- */
+  await t('analyze pure: hubs, communities, cycles, path confidence', async () => {
+    const a = require(path.join(__dirname, 'server', 'src', 'analyze.js'));
+    const s = {
+      nodes: {
+        'project:p': { id: 'project:p', type: 'project', label: 'P' },
+        'file:a': { id: 'file:a', type: 'file', label: 'a.js' },
+        'file:b': { id: 'file:b', type: 'file', label: 'b.js' },
+        'file:c': { id: 'file:c', type: 'file', label: 'c.js' },
+      },
+      edges: [
+        { source: 'project:p', target: 'file:a', type: 'contains' },
+        { source: 'file:a', target: 'file:b', type: 'imports', weight: 2, meta: { confidence: 'EXTRACTED' } },
+        { source: 'file:b', target: 'file:c', type: 'imports', weight: 2, meta: { confidence: 'EXTRACTED' } },
+        { source: 'file:c', target: 'file:a', type: 'imports', weight: 2, meta: { confidence: 'EXTRACTED' } },
+        { source: 'file:a', target: 'file:c', type: 'used-in', meta: { confidence: 'INFERRED' } },
+      ],
+      notes: {},
+    };
+    const hubs = a.godNodes(s, 3);
+    assert.equal(hubs.length, 3);
+    assert.equal(hubs.every((h) => h.score > 0 && h.degree > 0), true, JSON.stringify(hubs));
+    const comms = a.communities(s, 10);
+    assert.equal(comms.some((c) => c.size === 4), true, 'connected graph must form one community: ' + JSON.stringify(comms));
+    const cycles = a.findImportCycles(s, 5);
+    assert.equal(cycles.length >= 1, true, 'import cycle missed');
+    assert.equal(cycles[0].hops, 3, JSON.stringify(cycles[0]));
+    const p = a.shortestPath(s, 'project:p', 'file:c');
+    assert.equal(p.hops, 2, JSON.stringify(p));
+    assert.equal(p.path[0].id, 'project:p');
+    assert.equal(p.path[p.path.length - 1].id, 'file:c');
+    assert.equal(p.confidence, 'EXTRACTED');
+    const ex = a.explain(s, 'a.js');
+    assert.equal(ex.id, 'file:a');
+    assert.equal(ex.neighbors.length >= 2, true);
+    const scoped = a.scope(s, [{ id: 'file:a', score: 1 }], { hops: 1, limit: 10 });
+    assert.equal(scoped.nodes.length >= 3, true, JSON.stringify(scoped.nodes));
+    assert.equal(scoped.edges.every((e) => e.confidence === 'EXTRACTED' || e.confidence === 'INFERRED'), true);
+  });
+
+  await t('/api/god + /api/communities + /api/analyze', async () => {
+    const god = (await j('GET', '/api/god?limit=3', null, 200)).json;
+    assert.equal(Array.isArray(god.godNodes) && god.godNodes.length <= 3, true);
+    const c1 = (await j('GET', '/api/communities?limit=5', null, 200)).json;
+    const c2 = (await j('GET', '/api/communities?limit=5', null, 200)).json;
+    assert.equal(JSON.stringify(c1), JSON.stringify(c2), 'communities not deterministic');
+    const all = (await j('GET', '/api/analyze', null, 200)).json;
+    for (const key of ['nodes', 'edges', 'godNodes', 'communities', 'cycles', 'surprising']) {
+      assert.equal(key in all, true, `missing ${key}`);
+    }
+  });
+
+  await t('/api/path + /api/explain + /api/scope', async () => {
+    const pathRes = (await j('GET', `/api/path?from=${encodeURIComponent(projA.id)}&to=${encodeURIComponent('concept:dependency-injection')}`, null, 200)).json;
+    assert.equal(pathRes.hops, 1, JSON.stringify(pathRes));
+    assert.equal(pathRes.confidence, 'EXTRACTED');
+    const ex = (await j('GET', `/api/explain?id=${encodeURIComponent(projA.id)}`, null, 200)).json;
+    assert.equal(ex.id, projA.id);
+    assert.equal(typeof ex.community.id, 'string');
+    const scoped = (await j('GET', '/api/scope?q=dependency&hops=1&limit=5', null, 200)).json;
+    assert.equal(Array.isArray(scoped.nodes) && scoped.nodes.length > 0, true);
+    assert.equal(scoped.nodes.some((n) => n.id === 'concept:dependency-injection'), true);
+  });
+
+  await t('/api/export: json/svg/graphml/cypher/wiki shapes', async () => {
+    const json = await fetch(BASE + '/api/export?format=json');
+    assert.equal(json.status, 200);
+    const jd = await json.json();
+    assert.equal(Array.isArray(jd.nodes) && jd.nodes.length > 0, true);
+    assert.equal(Array.isArray(jd.edges) && jd.edges.length > 0, true);
+    assert.equal(jd.edges.every((e) => e.confidence === 'EXTRACTED' || e.confidence === 'INFERRED'), true);
+    const svg = await (await fetch(BASE + '/api/export?format=svg')).text();
+    assert.equal(svg.startsWith('<svg'), true);
+    assert.equal(svg.includes('</svg>'), true);
+    const gml = await (await fetch(BASE + '/api/export?format=graphml')).text();
+    assert.equal(gml.includes('<graphml') && gml.includes('</graphml>'), true);
+    const cy = await (await fetch(BASE + '/api/export?format=cypher')).text();
+    assert.equal(cy.includes('MERGE (n:Node'), true);
+    const wiki = await (await fetch(BASE + '/api/export?format=wiki')).json();
+    assert.equal(Object.keys(wiki).some((f) => f.endsWith('.md')), true);
+  });
+
+  await t('edge meta confidence round-trips via API', async () => {
+    const { json } = await j('POST', '/api/edge', {
+      source: projA.id, target: 'concept:dependency-injection', type: 'uses', meta: { confidence: 'INFERRED' },
+    }, 200);
+    assert.equal(json.edge.meta.confidence, 'INFERRED');
+    const detail = (await j('GET', `/api/node/${encodeURIComponent(projA.id)}`, null, 200)).json;
+    const edge = detail.edges.find((e) => e.target === 'concept:dependency-injection');
+    assert.equal(edge.meta.confidence, 'INFERRED');
+  });
+
   await t('persistence: debounce flush then kill, disk holds all', async () => {
     const counts = (await j('GET', '/api/health', null, 200)).json.counts;
     await wait(500);

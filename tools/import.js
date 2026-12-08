@@ -1,14 +1,14 @@
 'use strict';
 
-// Universal project importer for memHub: scans a folder tree (default: all of
-// not-hentai), upserts a project node per top-level directory, file nodes for
-// key files, "contains" edges, README summary notes (these feed embeddings, so
-// the 3D universe clusters related projects), and "related" edges between
-// projects that share distinctive vocabulary. Idempotent: re-run anytime, it
-// updates in place instead of duplicating.
+// Universal project importer for memHub: scans a folder tree (default: the
+// current directory), upserts a project node per top-level directory, file
+// nodes for key files, "contains" edges, README summary notes (these feed
+// embeddings, so the 3D universe clusters related projects), and "related"
+// edges between projects that share distinctive vocabulary. Idempotent:
+// re-run anytime, it updates in place instead of duplicating.
 //
 // Usage:
-//   node tools/import.js                       # C:\Users\Allen\not-hentai
+//   node tools/import.js                       # current directory
 //   node tools/import.js <root> [--max-files N] [--dry-run]
 //
 // Requires the web server (container or host) on 127.0.0.1:4777.
@@ -16,7 +16,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = process.argv[2] || 'C:\\Users\\Allen\\not-hentai';
+const ROOT = process.argv[2] || process.cwd();
 const args = process.argv.slice(3);
 const DRY = args.includes('--dry-run');
 let maxFiles = 12;
@@ -132,7 +132,7 @@ function readmeSummary(dir) {
       const rel = f.slice(ROOT.length).replace(/^[\\/]/, '').replace(/\\/g, '/').toLowerCase();
       const fu = await api('POST', '/api/node', { type: 'file', label: rel, meta: { path: f } });
       if (!fu.json.node) continue;
-      await api('POST', '/api/edge', { source: node.id, target: fu.json.node.id, type: 'contains' });
+      await api('POST', '/api/edge', { source: node.id, target: fu.json.node.id, type: 'contains', meta: { confidence: 'EXTRACTED' } });
       filesAdded++;
     }
     results.push({ id: node.id, label: entry.name, files: filesAdded, summary: !!summary });
@@ -156,7 +156,7 @@ function readmeSummary(dir) {
       seen.add(key);
       const source = a < b ? a : b, target = a < b ? b : a;
       const weight = Math.min(1, shared / 12);
-      const e = await api('POST', '/api/edge', { source, target, type: 'related', weight });
+      const e = await api('POST', '/api/edge', { source, target, type: 'related', weight, meta: { confidence: 'INFERRED', shared } });
       if (e.status === 200) console.log(`related: ${source.replace('project:', '')} <-> ${target.replace('project:', '')} (w=${weight.toFixed(2)}, shared=${shared})`);
     }
   }

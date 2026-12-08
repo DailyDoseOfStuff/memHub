@@ -1,0 +1,54 @@
+# Changelog
+
+## 2.1.0
+
+Graph intelligence, shared by every surface (REST, MCP, CLI), plus code-graph
+extraction quality. No schema break: older stores load unchanged.
+
+### Added
+
+- `server/src/analyze.js` - pure graph analysis: confidence-weighted hubs,
+  deterministic greedy-modularity communities (no random seed), surprising
+  cross-community links, import cycles, shortest path with weakest-hop
+  confidence, per-node explain, scoped BFS query, and a combined summary.
+- `server/src/export.js` - deterministic exports: JSON, standalone HTML, SVG,
+  GraphML, Cypher, a markdown wiki, and an Obsidian vault (one file per node).
+- REST: `GET /api/analyze`, `/api/god`, `/api/communities`, `/api/surprising`,
+  `/api/cycles`, `/api/path`, `/api/explain`, `/api/scope`, `/api/export`.
+- MCP: `memhub_god_nodes`, `memhub_communities`, `memhub_path`,
+  `memhub_explain`, `memhub_analyze`, `memhub_export`.
+- CLI: `analyze`, `god`, `communities`, `path`, `explain`, `query`, `export`.
+- Edge confidence: `meta.confidence` is `EXTRACTED` (literal or explicit) or
+  `INFERRED` (heuristic). Absent means `EXTRACTED`, so legacy stores are valid.
+- Code graph emits literal `imports` edges between files (`import` / `require` /
+  Python `from` / Rust `mod`, resolved relative specs) tagged `EXTRACTED`;
+  word-usage links stay `used-in` / `INFERRED`.
+
+### Changed
+
+- `store.upsertEdge` accepts optional `meta`; `POST /api/edge` and the Rust
+  engine pass it through, so confidence survives both engines.
+- MCP runs on the JS implementation so analysis tools are available whichever
+  engine serves HTTP. The Rust engine keeps the faster `serve` paths.
+- `memhub mcp` no longer delegates to the Rust binary.
+- Version 2.1.0 across `package.json`, the plugin manifests and `rust/Cargo.toml`.
+- `GET /api/health` reports the package version instead of a hardcoded string.
+- `tools/codegraph.js` and `tools/import.js` default to `process.cwd()` /
+  `MEMHUB_TREE_ROOT` instead of a machine-specific path.
+- Small communities fold into their strongest neighbour, so the wiki and the
+  community list stay readable on a 10k-node code graph.
+
+### Fixed
+
+- Rust `upsert_edge` now persists `meta`, matching the JS contract.
+- Repo is machine-neutral: personal paths removed from docs, eval sets and
+  tools; only the marketplace manifests carry repo-relative references.
+
+### Verified
+
+- `node test.js`: 61 passed.
+- `cargo test`: 7 unit + 4 integration passed.
+- `npm run test:parity`: Node and Rust layout bit-identical
+  (`hash 05dfcba127bed3c0`).
+- Budgeted recall on the live 9,866-node graph: 400 tokens used, 3,216 full,
+  88% saved, recorded in the token ledger.

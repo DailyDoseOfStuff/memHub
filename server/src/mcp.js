@@ -1,10 +1,12 @@
 'use strict';
 
-const engine = require('./engine');
-if (engine.delegate('mcp')) return;
-
+// MCP stays on the JS implementation on purpose: the graph-intelligence tools
+// (analyze/communities/path/explain/export) are shared with the REST API and
+// must work whichever engine serves HTTP. The Rust engine still owns `serve`.
 const store = require('./store');
 const graph = require('./graph');
+const analyze = require('./analyze');
+const exporter = require('./export');
 
 store.load();
 
@@ -122,6 +124,70 @@ const TOOLS = [
     name: 'memhub_backup',
     description: 'Write full backup JSON into the memHub data dir.',
     inputSchema: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'memhub_god_nodes',
+    description: 'Most-connected nodes (god nodes / hubs), ranked by confidence-weighted degree. Use to find the components everything flows through.',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'number', description: 'Max hubs (default 10, max 200).' } },
+      required: [],
+    },
+  },
+  {
+    name: 'memhub_communities',
+    description: 'Deterministic communities (weighted label propagation) with size, cohesion and a LLM-free label. Use to map subsystems.',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'number', description: 'Max communities (default 50).' } },
+      required: [],
+    },
+  },
+  {
+    name: 'memhub_path',
+    description: 'Shortest path between two nodes, with the weakest-hop confidence (EXTRACTED or INFERRED). Use to trace how two things connect.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from: { type: 'string', description: 'Start node id (or exact label).' },
+        to: { type: 'string', description: 'End node id (or exact label).' },
+      },
+      required: ['from', 'to'],
+    },
+  },
+  {
+    name: 'memhub_explain',
+    description: 'Explain one node: type, community, degree, edge types and strongest neighbours.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string', description: 'Node id (or exact label).' } },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'memhub_analyze',
+    description: 'Graph report in one call: hubs, communities, import cycles and surprising cross-community links.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        god: { type: 'number', description: 'Hub count (default 10).' },
+        communities: { type: 'number', description: 'Community count (default 20).' },
+        cycles: { type: 'number', description: 'Cycle count (default 10).' },
+        surprising: { type: 'number', description: 'Surprising-link count (default 10).' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'memhub_export',
+    description: 'Export the graph as json, html, svg, graphml, cypher, wiki or obsidian. Large outputs are truncated; use GET /api/export for the full file.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        format: { type: 'string', description: 'json (default), html, svg, graphml, cypher, wiki, obsidian.' },
+      },
+      required: [],
+    },
   },
 ];
 
@@ -273,6 +339,19 @@ const HANDLERS = {
   memhub_stats: () => graph.stats(),
   memhub_list_notes: (args) => listNotes(args),
   memhub_backup: () => graph.makeBackupFile(),
+  memhub_god_nodes: (args) => ({ godNodes: analyze.godNodes(store.getStore(), args.limit) }),
+  memhub_communities: (args) => ({ communities: analyze.communities(store.getStore(), args.limit) }),
+  memhub_path: (args) => analyze.shortestPath(store.getStore(), args.from, args.to),
+  memhub_explain: (args) => analyze.explain(store.getStore(), args.id),
+  memhub_analyze: (args) => analyze.summary(store.getStore(), args),
+  memhub_export: (args) => {
+    const out = exporter.render(store.getStore(), analyze, args.format || 'json');
+    const body = out.body;
+    if (body.length > 200000) {
+      return { truncated: true, bytes: body.length, hint: 'GET /api/export?format=' + (args.format || 'json') + ' for the full export' };
+    }
+    return { format: args.format || 'json', contentType: out.contentType, body };
+  },
 };
 
 function respond(msg) {

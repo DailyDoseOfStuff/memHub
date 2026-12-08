@@ -3,6 +3,8 @@
 const store = require('./store');
 const graph = require('./graph');
 const embedModule = require('./embed');
+const analyze = require('./analyze');
+const exporter = require('./export');
 
 const BODY_LIMIT = 2 * 1024 * 1024;
 
@@ -22,6 +24,18 @@ function respond(res, code, obj) {
     'Access-Control-Allow-Headers': 'Content-Type',
   });
   res.end(JSON.stringify(obj));
+}
+
+function respondRaw(res, code, contentType, body, filename) {
+  const headers = {
+    'Content-Type': contentType,
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+  };
+  if (filename) headers['Content-Disposition'] = `attachment; filename="${filename}"`;
+  res.writeHead(code, headers);
+  res.end(body);
 }
 
 function readBody(req) {
@@ -134,7 +148,7 @@ async function handle(req, res, url) {
       const s = store.getStore();
       return respond(res, 200, {
         ok: true,
-        version: '1.3.0',
+        version: require('../../package.json').version,
         counts: {
           nodes: Object.keys(s.nodes).length,
           edges: s.edges.length,
@@ -295,7 +309,7 @@ async function handle(req, res, url) {
     if (method === 'POST' && path === '/api/edge') {
       const bad = requireStrings(body, ['source', 'target']);
       if (bad) return respond(res, bad.code, bad);
-      const edge = store.upsertEdge(body.source, body.target, body.type, body.weight);
+      const edge = store.upsertEdge(body.source, body.target, body.type, body.weight, body.meta);
       store.saveDebounced();
       return respond(res, 200, { edge });
     }
@@ -382,6 +396,59 @@ async function handle(req, res, url) {
       const r = graph.neighbors(id, Number.isFinite(hops) && hops >= 1 ? hops : 2);
       const subgraph = { ...r.subgraph, nodes: r.subgraph.nodes.map(publicNode) };
       return respond(res, 200, { center: r.center, subgraph });
+    }
+
+    // ---- graph intelligence (hubs, communities, paths, explain, export) ----
+    if (method === 'GET' && path === '/api/god') {
+      const limit = parseInt(url.searchParams.get('limit'), 10);
+      return respond(res, 200, { godNodes: analyze.godNodes(store.getStore(), limit) });
+    }
+    if (method === 'GET' && path === '/api/communities') {
+      const limit = parseInt(url.searchParams.get('limit'), 10);
+      return respond(res, 200, { communities: analyze.communities(store.getStore(), limit) });
+    }
+    if (method === 'GET' && path === '/api/surprising') {
+      const limit = parseInt(url.searchParams.get('limit'), 10);
+      return respond(res, 200, { surprising: analyze.surprisingConnections(store.getStore(), limit) });
+    }
+    if (method === 'GET' && path === '/api/cycles') {
+      const limit = parseInt(url.searchParams.get('limit'), 10);
+      return respond(res, 200, { cycles: analyze.findImportCycles(store.getStore(), limit) });
+    }
+    if (method === 'GET' && path === '/api/path') {
+      const from = url.searchParams.get('from') || url.searchParams.get('a') || '';
+      const to = url.searchParams.get('to') || url.searchParams.get('b') || '';
+      if (!from || !to) return respond(res, 400, { error: 'missing from/to' });
+      const r = analyze.shortestPath(store.getStore(), from, to);
+      return respond(res, r.error && !r.from ? 404 : 200, r);
+    }
+    if (method === 'GET' && path === '/api/explain') {
+      const id = url.searchParams.get('id') || '';
+      if (!id) return respond(res, 400, { error: 'missing id' });
+      const r = analyze.explain(store.getStore(), id);
+      return respond(res, r.error ? 404 : 200, r);
+    }
+    if (method === 'GET' && path === '/api/analyze') {
+      const g = parseInt(url.searchParams.get('god'), 10);
+      const c = parseInt(url.searchParams.get('communities'), 10);
+      const s = parseInt(url.searchParams.get('surprising'), 10);
+      const y = parseInt(url.searchParams.get('cycles'), 10);
+      return respond(res, 200, analyze.summary(store.getStore(), { god: g, communities: c, surprising: s, cycles: y }));
+    }
+    if (method === 'GET' && path === '/api/scope') {
+      const q = url.searchParams.get('q') || '';
+      if (!q.trim()) return respond(res, 200, { nodes: [], edges: [], hits: [] });
+      const limit = parseInt(url.searchParams.get('limit'), 10) || 5;
+      const hops = parseInt(url.searchParams.get('hops'), 10);
+      const ranked = await graph.recall(q, limit, embedModule.embed);
+      const sub = analyze.scope(store.getStore(), ranked.results, { hops, limit: 60 });
+      return respond(res, 200, { mode: ranked.mode, hits: ranked.results, ...sub });
+    }
+    if (method === 'GET' && path === '/api/export') {
+      const format = url.searchParams.get('format') || 'json';
+      const out = exporter.render(store.getStore(), analyze, format);
+      const ext = format === 'obsidian' || format === 'wiki' ? 'json' : format;
+      return respondRaw(res, 200, out.contentType, out.body, `memhub-graph.${ext}`);
     }
 
     // ---- backup ----

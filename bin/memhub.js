@@ -200,6 +200,60 @@ function runSetup(argv) {
   console.log('Start the universe UI:  memhub serve   ->  http://127.0.0.1:4777');
 }
 
+// ---------- graph intelligence (CLI, reads the local store directly) ----------
+
+function localStore() {
+  const store = require(path.join(ROOT, 'server', 'src', 'store.js'));
+  store.load();
+  return store;
+}
+
+function optValue(args, name, fallback) {
+  const i = args.indexOf(name);
+  if (i >= 0 && args[i + 1] != null) return args[i + 1];
+  return fallback;
+}
+
+function graphTools(args, fn) {
+  const store = localStore();
+  const analyze = require(path.join(ROOT, 'server', 'src', 'analyze.js'));
+  try {
+    const out = fn(store.getStore(), analyze);
+    if (out !== undefined) console.log(typeof out === 'string' ? out : JSON.stringify(out, null, 2));
+  } finally {
+    try { store.closeForExit(); } catch { /* best effort */ }
+  }
+}
+
+function runExport(args) {
+  const store = localStore();
+  const analyze = require(path.join(ROOT, 'server', 'src', 'analyze.js'));
+  const exporter = require(path.join(ROOT, 'server', 'src', 'export.js'));
+  const format = optValue(args, '--format', args[0] && !args[0].startsWith('--') ? args[0] : 'json');
+  const outFile = optValue(args, '--out', null);
+  try {
+    const s = store.getStore();
+    if (format === 'wiki' || format === 'obsidian') {
+      const dir = outFile || path.join(process.cwd(), `memhub-${format}`);
+      const files = exporter.markdownFiles(s, analyze, { format });
+      fs.mkdirSync(dir, { recursive: true });
+      for (const [name, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), body);
+      console.log(`Wrote ${Object.keys(files).length} markdown files to ${dir}`);
+      return;
+    }
+    const out = exporter.render(s, analyze, format);
+    if (outFile) {
+      fs.mkdirSync(path.dirname(path.resolve(outFile)), { recursive: true });
+      fs.writeFileSync(outFile, out.body);
+      console.log(`Wrote ${format} export to ${outFile}`);
+    } else {
+      process.stdout.write(out.body + (out.body.endsWith('\n') ? '' : '\n'));
+    }
+  } finally {
+    try { store.closeForExit(); } catch { /* best effort */ }
+  }
+}
+
 // ---------- dispatch ----------
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -212,7 +266,6 @@ switch (cmd || 'serve') {
     require(path.join(ROOT, 'server', 'src', 'index.js'));
     break;
   case 'mcp':
-    if (engine.delegateSync('mcp', rest)) break;
     require(MCP);
     break;
   case 'setup':
@@ -238,6 +291,50 @@ switch (cmd || 'serve') {
   }
   case 'data':
     console.log(DATA_DIR);
+    break;
+  case 'analyze':
+    graphTools(rest, (s, a) => a.summary(s, {
+      god: optValue(rest, '--god', 10),
+      communities: optValue(rest, '--communities', 20),
+      cycles: optValue(rest, '--cycles', 10),
+      surprising: optValue(rest, '--surprising', 10),
+    }));
+    break;
+  case 'god':
+  case 'hubs':
+    graphTools(rest, (s, a) => a.godNodes(s, optValue(rest, '--limit', 20)));
+    break;
+  case 'communities':
+    graphTools(rest, (s, a) => a.communities(s, optValue(rest, '--limit', 50)));
+    break;
+  case 'path': {
+    if (rest.length < 2) { console.error('usage: memhub path <from> <to>'); process.exitCode = 1; break; }
+    graphTools(rest, (s, a) => a.shortestPath(s, rest[0], rest[1]));
+    break;
+  }
+  case 'explain': {
+    if (!rest[0]) { console.error('usage: memhub explain <id-or-label>'); process.exitCode = 1; break; }
+    graphTools(rest, (s, a) => a.explain(s, rest[0]));
+    break;
+  }
+  case 'scope':
+  case 'query': {
+    const positional = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--limit' || rest[i] === '--hops') { i++; continue; }
+      positional.push(rest[i]);
+    }
+    const q = positional.join(' ').trim();
+    if (!q) { console.error('usage: memhub query "<question>" [--limit 5] [--hops 1]'); process.exitCode = 1; break; }
+    graphTools(rest, (s, a) => {
+      const graph = require(path.join(ROOT, 'server', 'src', 'graph.js'));
+      const hits = graph.search(q, Number(optValue(rest, '--limit', 5)) || 5);
+      return { hits, ...a.scope(s, hits, { hops: Number(optValue(rest, '--hops', 1)), limit: 60 }) };
+    });
+    break;
+  }
+  case 'export':
+    runExport(rest);
     break;
   case 'graphs': {
     const res = engine.delegateSync('graphs', rest);
@@ -265,6 +362,14 @@ switch (cmd || 'serve') {
       '  memhub import <dir>     folder-tree importer',
       '  memhub codegraph <dir>  symbol-level code importer',
       '  memhub data             print the resolved data dir',
+      '  memhub analyze          hubs, communities, cycles, surprising links',
+      '  memhub god [--limit N]  most-connected nodes',
+      '  memhub communities      deterministic subsystems',
+      '  memhub path <from> <to> shortest connection, weakest-hop confidence',
+      '  memhub explain <id>     node community, degree and neighbours',
+      '  memhub query <text>     scoped subgraph for a question',
+      '  memhub export [format]  json|html|svg|graphml|cypher|wiki|obsidian',
+      '                          (--format F --out FILE; wiki/obsidian write a dir)',
     ].join('\n'));
     break;
   default:

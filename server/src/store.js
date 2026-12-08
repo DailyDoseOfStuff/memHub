@@ -328,7 +328,7 @@ function deleteNode(id) {
   return true;
 }
 
-function upsertEdge(source, target, type, weight) {
+function upsertEdge(source, target, type, weight, meta) {
   source = ensureConceptNode(source);
   target = ensureConceptNode(target);
   invalidateEdges();
@@ -337,6 +337,7 @@ function upsertEdge(source, target, type, weight) {
   if (existing) {
     existing.type = type || 'related';
     if (weight != null) existing.weight = weight;
+    if (meta && typeof meta === 'object') existing.meta = { ...(existing.meta || {}), ...meta };
     bumpGraphRev();
     schedDirtySave();
     return existing;
@@ -347,7 +348,7 @@ function upsertEdge(source, target, type, weight) {
     target,
     type: type || 'related',
     weight: weight == null ? 1 : weight,
-    meta: {},
+    meta: meta && typeof meta === 'object' ? { ...meta } : {},
     createdAt: nowIso(),
   };
   store.edges.push(edge);

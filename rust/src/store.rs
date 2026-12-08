@@ -467,17 +467,28 @@ impl GraphStore {
         target: &str,
         kind: Option<&str>,
         weight: Option<f64>,
+        meta: Option<Value>,
     ) -> Edge {
         let s = self.ensure_concept_node(source);
         let t = self.ensure_concept_node(target);
         let kind = kind.unwrap_or("related").to_string();
         let id = format!("edge:{}::{}::{}", s, t, kind);
+        let meta_new = meta.clone();
         if let Some(i) = self.edge_idx.get(&id).copied() {
             if let Some(e) = self.data.edges.get_mut(i) {
                 let old = e.clone();
                 e.kind = kind;
                 if let Some(w) = weight {
                     e.weight = w;
+                }
+                if let Some(m) = meta {
+                    if let Value::Object(map) = m {
+                        if let Value::Object(cur) = &mut e.meta {
+                            cur.extend(map);
+                        } else {
+                            e.meta = Value::Object(map);
+                        }
+                    }
                 }
                 let updated = e.clone();
                 self.unindex_edge(&old);
@@ -494,7 +505,9 @@ impl GraphStore {
             target: t.clone(),
             kind: kind.clone(),
             weight: weight.unwrap_or(1.0),
-            meta: obj(),
+            meta: meta_new
+                .filter(|m| m.is_object())
+                .unwrap_or_else(obj),
             created_at: now_iso(),
             extra: Map::new(),
         };
