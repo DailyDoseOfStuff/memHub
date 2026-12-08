@@ -178,7 +178,6 @@ input, textarea, select { font: inherit; color: inherit; }
   border-radius: 8px;
   font-size: 13px;
   white-space: nowrap;
-  backdrop-filter: blur(6px);
   transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
 }
 .btn:hover {
@@ -288,7 +287,6 @@ input, textarea, select { font: inherit; color: inherit; }
 #graph-3d {
   position: absolute;
   inset: 0;
-  filter: drop-shadow(0 0 12px rgba(120, 128, 140, 0.10));
 }
 #graph-3d canvas { display: block; }
 
@@ -318,7 +316,6 @@ input, textarea, select { font: inherit; color: inherit; }
   display: flex;
   flex-direction: column;
   background: rgba(26, 26, 46, 0.72);
-  backdrop-filter: blur(10px);
   border-right: 1px solid var(--border);
   transition: width 0.2s ease, padding 0.2s ease;
   overflow: hidden;

@@ -978,5 +978,7 @@
     } catch { /* server down: bar keeps last value */ }
   }
 
-  document.addEventListener('DOMContentLoaded', init);
+  // boot.js injects this file after DOMContentLoaded may already have fired.
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
 })();

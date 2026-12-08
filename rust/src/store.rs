@@ -86,6 +86,16 @@ fn obj() -> Value {
 impl GraphStore {
     pub fn from_data(key: &str, name: &str, dir: PathBuf, mut data: StoreData, cumulative: bool) -> Self {
         data.ensure_defaults();
+        // Stamp the files we just loaded: otherwise refresh_if_stale treats the
+        // next open (1 s later) as an external write, reloads, and bumps the
+        // layout epoch — discarding an in-flight layout compute.
+        let disk_stamp = [
+            crate::paths::file_mtime(&dir.join("store.json")),
+            crate::paths::file_mtime(&dir.join("store.bin")),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
         let mut s = GraphStore {
             key: key.to_string(),
             name: name.to_string(),
@@ -97,7 +107,7 @@ impl GraphStore {
             json_dirty: false,
             loaded_at: Instant::now(),
             last_stat: Instant::now(),
-            disk_stamp: None,
+            disk_stamp,
             last_json_save: Instant::now(),
             edge_idx: HashMap::new(),
             adj: HashMap::new(),

@@ -31,9 +31,30 @@
     if (root.__memhubPerf.length > 80) root.__memhubPerf.shift();
   }
   const getThree = () => root.THREE || (root.ForceGraph3D && root.ForceGraph3D.THREE) || null;
-  function nodeTooltipHtml(n) {
-    const desc = n.meta && typeof n.meta === 'object' && typeof n.meta.desc === 'string' ? n.meta.desc.trim() : '';
-    return `${escLabel(n.label)} [${escLabel(n.type)}]${desc ? `<br><span style="color:#9aa3ae;white-space:pre-wrap">${escLabel(desc)}</span>` : ''}`;
+  function nodeTitleHtml(n) {
+    return `<b>${escLabel(n && n.label)}</b> <span style="color:#8b93a7">${escLabel(n && n.type)}</span>`;
+  }
+  function metaRowsHtml(meta) {
+    if (!meta || typeof meta !== 'object') return '';
+    const rows = [];
+    for (const k of Object.keys(meta)) {
+      const v = meta[k];
+      if (v == null || typeof v === 'object') continue;
+      rows.push(`<div><span style="color:#8b93a7">${escLabel(k)}</span> ${escLabel(String(v))}</div>`);
+      if (rows.length >= 6) break;
+    }
+    return rows.join('');
+  }
+  function nodeDetailHtml(detail) {
+    if (!detail) return '';
+    let html = '';
+    const desc = typeof detail.description === 'string' ? detail.description.trim() : '';
+    if (desc) html += `<div style="margin-top:4px;white-space:pre-wrap">${escLabel(desc)}</div>`;
+    const rows = metaRowsHtml(detail.node && detail.node.meta);
+    if (rows) html += `<div style="margin-top:4px">${rows}</div>`;
+    const notes = Array.isArray(detail.notes) ? detail.notes.length : 0;
+    if (notes) html += `<div style="margin-top:3px;color:#8b93a7">${notes} note${notes === 1 ? '' : 's'}</div>`;
+    return html;
   }
 
   // ---- vector math ----
@@ -175,9 +196,12 @@
       this._batch = null;         // GPU buffers and picking state for batched mode
       this._kgCleared = false;
       this._lastHoverAt = 0;
-      this._hoverIdx = -1;
       this._downPos = null;
       this._tooltip = null;
+      this._hoverTimer = null;
+      this._hoverDetailId = null;
+      this._hoverDetail = new Map(); // node id -> /api/node detail (hover dwell cache)
+      this._fittedKey = null;        // graph key whose layout the camera already framed
 
       this.kg = new root.ForceGraph3D(container);
       // transparent canvas: the nebula/starfield depth lives in CSS behind it
@@ -187,7 +211,7 @@
         .nodeRelSize(NODE_REL_SIZE)
         .nodeVal((n) => (n._proj ? 9 : 2.2 + Math.sqrt(n._deg || 0) * 1.1)) // project cores are the big stars
         .nodeColor((n) => n._color || '#8b929d')
-        .nodeLabel(nodeTooltipHtml)
+        .nodeLabel(() => null) // tooltip is ours: key/title first, details after a dwell
         .linkColor((l) => (l.sim ? `rgba(129,140,248,${(0.30 + l.sim * 0.45).toFixed(2)})` : 'rgba(170,184,204,0.30)'))
         .linkWidth((l) => (l.sim ? Math.max(0.3, l.sim * 2.4) : Math.min(3.2, 0.3 + ((l.val || 1) - 1) * 0.7)))
         .linkOpacity(0.75)
@@ -196,8 +220,9 @@
           if (l.val != null) return `weight ${fmtVal(l.val)}`;
           return null;
         })
-        .onNodeClick((node) => this._handleNodeClick(node))
-        .onBackgroundClick(() => this._handleBgClick())
+        .onNodeClick((node) => { if (!this._batched) this._handleNodeClick(node); })
+        .onNodeHover((node) => { if (!this._batched) this._onHoverNode(node); })
+        .onBackgroundClick(() => { if (!this._batched) this._handleBgClick(); })
         .onEngineStop(() => {
           this._engineIdle = true;
           if (this._pending && this._seek(this._pending)) this._pending = null;
@@ -241,6 +266,7 @@
         wake();
       }, { passive: true });
       container.addEventListener('pointermove', (e) => {
+        this._lastPointer = { x: e.clientX, y: e.clientY };
         if (this._paused) { wake(); this._idleSoon(1200); } // hover/tooltips need a live loop
         if (this._batched && !this._pointerDown) this._onBatchHover(e);
       }, { passive: true });
@@ -340,6 +366,7 @@
       if (next === this._graphKey) return;
       this._graphKey = next;
       this._rev = undefined; this._vec = {}; this._cache = null; this._builtKey = null;
+      this._fittedKey = null;
     }
 
     setData(graphData) {
@@ -406,8 +433,45 @@
         } else {
           try { this.kg.refresh(); } catch {}
         }
+        this._fitOnce();
         this._wake(600);
       }
+    }
+
+    // Frame the whole layout once per graph. The spherical seed is much wider
+    // than the old cube, so the default camera distance leaves most of it off
+    // screen. Batched mode keeps nodes outside three's graphData, so zoomToFit
+    // cannot see them; compute the bounds here instead.
+    _fitOnce() {
+      if (this._fittedKey === this._graphKey) return;
+      if (!this._sv || !this._sv.positions) return; // frame the real layout, not the placeholder
+      const nodes = this._batch ? this._batch.nodes : null;
+      if (!nodes || !nodes.length) return;
+      let sx = 0, sy = 0, sz = 0;
+      for (const n of nodes) { sx += n.x || 0; sy += n.y || 0; sz += n.z || 0; }
+      const cx = sx / nodes.length, cy = sy / nodes.length, cz = sz / nodes.length;
+      const dists = new Float64Array(nodes.length);
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        const dx = (n.x || 0) - cx, dy = (n.y || 0) - cy, dz = (n.z || 0) - cz;
+        dists[i] = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      }
+      dists.sort();
+      // 97th percentile: the farthest few nodes are sparse outliers and would
+      // shrink the whole cloud to a dot.
+      const radius = dists[Math.floor(dists.length * 0.97)] || dists[dists.length - 1];
+      if (!Number.isFinite(radius) || radius <= 0) return;
+      this._fittedKey = this._graphKey;
+      const cam = this.kg.camera();
+      const fov = ((cam && cam.fov) || 50) * Math.PI / 180;
+      const aspect = (cam && cam.aspect) || window.innerWidth / Math.max(1, window.innerHeight);
+      const fitH = radius / Math.sin(fov / 2);
+      const fitW = radius / Math.sin(Math.atan(Math.tan(fov / 2) * aspect));
+      const dist = Math.max(fitH, fitW) * 1.05;
+      try {
+        this.kg.cameraPosition({ x: cx, y: cy, z: cz + dist }, { x: cx, y: cy, z: cz }, 700);
+        this._wake(1800); // keep the loop alive until the camera tween ends
+      } catch {}
     }
 
     // Clear everything tied to the previous graph (selection -> different store).
@@ -421,9 +485,12 @@
       this._vec = {}; this._rev = undefined;
       this._cache = null; this._pending = null; this._tries = 0;
       this._sv = null; this._builtKey = null;
+      this._fittedKey = null;
       this.focusedIds = null; this.selectedId = null; this.allowedIds = null;
       this._lastClickId = null;
       this._teardownBatch();
+      this._hideTooltip();
+      this._hoverDetail.clear();
       try { this.kg.graphData({ nodes: [], links: [] }); this._kgCleared = true; } catch {}
       this._engineIdle = true;
       this.resume();
@@ -690,6 +757,7 @@
         raycaster: new THREE.Raycaster(),
       };
       this._applyBatchVisibility();
+      this._fitOnce();
     }
 
     _syncBatchPositions() {
@@ -783,35 +851,91 @@
 
     _onBatchHover(e) {
       const now = nowMs();
-      if (now - this._lastHoverAt < 40) return;
+      if (now - this._lastHoverAt < 50) return;
       this._lastHoverAt = now;
       const idx = this._pickBatchNode(e.clientX, e.clientY);
-      if (idx >= 0) {
-        this._container.style.cursor = 'pointer';
-        if (!this._tooltip && root.document) {
-          const tip = root.document.createElement('div');
-          tip.className = 'scene-tooltip';
-          tip.style.cssText = 'position:fixed;pointer-events:none;z-index:50;display:none;max-width:340px;color:#e0e0e0;background:rgba(15,15,26,0.92);border:1px solid #3a3a5e;border-radius:6px;padding:5px 8px;font-size:12px;';
-          root.document.body.appendChild(tip);
-          this._tooltip = tip;
-        }
-        if (this._tooltip) {
-          if (this._hoverIdx !== idx) {
-            this._tooltip.innerHTML = nodeTooltipHtml(this._batch.nodes[idx]);
-            this._hoverIdx = idx;
-          }
-          this._tooltip.style.left = (e.clientX + 14) + 'px';
-          this._tooltip.style.top = (e.clientY + 14) + 'px';
-          this._tooltip.style.display = 'block';
-        }
-      } else {
+      if (idx < 0) {
         this._container.style.cursor = 'grab';
         this._hideTooltip();
+        return;
       }
+      this._showHoverNode(this._batch.nodes[idx], e.clientX, e.clientY);
+    }
+
+    _onHoverNode(node) {
+      if (!node) {
+        this._container.style.cursor = 'grab';
+        this._hideTooltip();
+        return;
+      }
+      const p = this._lastPointer || { x: 0, y: 0 };
+      this._showHoverNode(node, p.x, p.y);
+    }
+
+    _showHoverNode(node, x, y) {
+      this._container.style.cursor = 'pointer';
+      this._ensureTooltip();
+      if (!this._tooltip) return;
+      if (!this._hoverNode || this._hoverNode.id !== node.id) {
+        this._hoverNode = node;
+        // Key/title only until the pointer has dwelt on this node.
+        this._tooltip.innerHTML = nodeTitleHtml(node);
+        this._hoverDetailId = node.id;
+        this._scheduleDetail(node.id);
+      }
+      const vw = root.innerWidth || 1920;
+      this._tooltip.style.left = Math.min(x + 14, vw - 360) + 'px';
+      this._tooltip.style.top = (y + 14) + 'px';
+      this._tooltip.style.display = 'block';
+    }
+
+    _ensureTooltip() {
+      if (this._tooltip || !root.document) return;
+      const tip = root.document.createElement('div');
+      tip.className = 'scene-tooltip';
+      tip.style.cssText = 'position:fixed;pointer-events:none;z-index:50;display:none;max-width:340px;color:#e0e0e0;background:rgba(15,15,26,0.92);border:1px solid #3a3a5e;border-radius:6px;padding:5px 8px;font-size:12px;line-height:1.35;';
+      root.document.body.appendChild(tip);
+      this._tooltip = tip;
+    }
+
+    // Fetch full node detail only after a solid dwell on the same node.
+    _scheduleDetail(id) {
+      if (this._hoverTimer) { clearTimeout(this._hoverTimer); this._hoverTimer = null; }
+      const cached = this._hoverDetail.get(id);
+      if (cached) { this._renderDetail(cached); return; }
+      this._hoverTimer = setTimeout(() => {
+        this._hoverTimer = null;
+        if (this._hoverDetailId !== id) return;
+        this._fetchDetail(id);
+      }, 1000);
+    }
+
+    async _fetchDetail(id) {
+      const graph = this._graphKey;
+      let detail = null;
+      try {
+        const res = await fetch('/api/node/' + encodeURIComponent(id) +
+          (graph ? '?graph=' + encodeURIComponent(graph) : ''));
+        if (res.ok) detail = await res.json();
+      } catch {}
+      if (!detail) return;
+      this._hoverDetail.set(id, detail);
+      if (this._hoverDetail.size > 200) {
+        const oldest = this._hoverDetail.keys().next();
+        if (!oldest.done) this._hoverDetail.delete(oldest.value);
+      }
+      if (this._hoverDetailId === id) this._renderDetail(detail);
+    }
+
+    _renderDetail(detail) {
+      if (!this._tooltip || !detail) return;
+      this._tooltip.innerHTML = nodeTitleHtml(this._hoverNode) + nodeDetailHtml(detail);
     }
 
     _hideTooltip() {
-      this._hoverIdx = -1;
+      this._hoverNode = null;
+      this._hoverDetailId = null;
+      if (this._hoverTimer) { clearTimeout(this._hoverTimer); this._hoverTimer = null; }
       if (this._tooltip) this._tooltip.style.display = 'none';
     }
 

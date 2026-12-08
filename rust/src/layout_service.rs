@@ -14,7 +14,7 @@ const SYNC_LIMIT: usize = 400;
 #[derive(Clone)]
 struct Inputs {
     ids: Vec<String>,
-    vectors: BTreeMap<String, Vec<f32>>,
+    vectors: BTreeMap<String, Vec<f64>>,
     hashes: BTreeMap<String, String>,
     types: BTreeMap<String, String>,
     edges: Vec<(String, String, f64)>,

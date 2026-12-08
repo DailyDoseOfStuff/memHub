@@ -149,7 +149,7 @@ fn parse_time(s: &str) -> Option<i64> {
         .map(|d| d.timestamp_millis())
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f64 {
+fn cosine(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
     let mut dot = 0.0f64;
     let mut na = 0.0f64;
@@ -168,7 +168,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
-pub fn recall(g: &GraphStore, q: &str, limit: Option<i64>, qvec: Option<&[f32]>) -> Value {
+pub fn recall(g: &GraphStore, q: &str, limit: Option<i64>, qvec: Option<&[f64]>) -> Value {
     let k = clamp_limit(limit);
     let token = search(g, q, Some(k as i64));
     let Some(qv) = qvec.filter(|v| !v.is_empty()) else {

@@ -174,6 +174,30 @@ Graceful degradation confirmed: payload gets leaner at low budgets, never gutted
 - Quality eval unchanged after all changes: PASS, 95/95/90% retention,
   100% top hits, latency 51-62ms.
 
+## Round 7 — Cross-engine layout parity (2026-12-06)
+
+- **Claim tested, not assumed.** New `tools/parity.js` (`npm run test:parity`)
+  seeds one deterministic store (120 nodes, 384-d vectors in three clusters,
+  project galaxies, real + kNN links), serves it from both engines, and
+  compares `hash`, union links, and every coordinate. First run failed.
+- **Three real bugs found and fixed:**
+  1. **Rust parsed vectors as `f32`** — every cosine differed ~1e-9, so the
+     hash and the whole map diverged. Stored vectors are `f64` now
+     (`model.rs`, `layout.rs`, `graph.rs`, `layout_service.rs`, `embed.rs`).
+  2. **`serde_json` default float parsing is ~1 ULP off** — enabling the
+     `float_roundtrip` feature makes parsed vectors bit-identical to
+     `JSON.parse`. One-ULP input error still changed the layout seed.
+  3. **The port was not line-for-line:** JS clamped each displacement axis
+     separately while Rust clamped radially, and JS seeded with
+     `Math.cbrt/sin/cos`, whose libm/V8 rounding differs from Rust. Both
+     engines now use a fixed binary-search `icbrt` and sphere rejection
+     sampling (only `+ - * / sqrt`), and both clamp radially.
+- `SEED_GEN` 2 -> 3 in both engines: positions changed, so cached maps are
+  invalidated through the existing hash payload. `/api/layout` recomputes on
+  the next request.
+- Result: `[parity] ok: hash 05dfcba127bed3c0, 120 positions, 323 links,
+  bit-identical`. JS e2e 56/56, Rust 11/11.
+
 ## Key files
 
 - `server/src/graph.js` — search scoring, recall merge, budget recall engine (`budgetNeighbors`, `blockCost`, `fitBlock`, `dedupeLabels`, fair-share allocation, parent-file enrichment).

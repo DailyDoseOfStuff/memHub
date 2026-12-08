@@ -13,7 +13,7 @@ pub struct Embedding {
     #[serde(default)]
     pub dim: usize,
     #[serde(default)]
-    pub v: Vec<f32>,
+    pub v: Vec<f64>,
     #[serde(default)]
     pub at: u64,
     #[serde(default)]

@@ -237,8 +237,11 @@ memhub recompute-layout
 
 - **Same contracts, faster paths.** Both engines implement the REST and MCP
   surfaces in [CONTRACT.md](CONTRACT.md). Layout math is a line-for-line port
-  (mulberry32, SHA-1, 250 iterations, identical link order), verified
-  bit-identical to `server/src/layout.js`.
+  (mulberry32, SHA-1, 250 iterations, identical link order, libm-free seeding),
+  verified bit-identical to `server/src/layout.js` by `npm run test:parity`
+  (same store, hash + links + every coordinate compared). Rust also reads
+  vectors with `serde_json/float_roundtrip` and stores them as `f64`, so cosine
+  values match JavaScript to the last bit.
 - **Per-project graphs are isolated.** Data lives in
   `<data>/graphs/<key>/store.json` (+ a fast `store.bin` cache) and a registry
   in `<data>/graphs.json`. MCP picks the nearest `.git`/`.memhub` project for

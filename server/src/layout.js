@@ -15,6 +15,21 @@ const KNN_K = 6;
 const MIN_COS = 0.35;
 const MAX_NODES = 2000; // O(N^2) kNN pass; beyond this only real edges link
 const ITERS = 250;
+// Bump when the seed or relaxation changes: coordinates must not be served from
+// an older cache. Part of the layout hash payload, so it invalidates cleanly.
+const SEED_GEN = 3;
+
+// Cube root via fixed binary search: only +, *, / and comparisons, so the Rust
+// port can reproduce every bit. Math.cbrt differs from Rust's libm by an ulp.
+function icbrt(x) {
+  if (!(x > 0)) return 0;
+  let lo = 0, hi = x > 1 ? x : 1;
+  for (let k = 0; k < 64; k++) {
+    const mid = (lo + hi) / 2;
+    if (mid * mid * mid < x) lo = mid; else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
 
 function cosine(a, b) {
   let dot = 0, na = 0, nb = 0;
@@ -103,6 +118,7 @@ function layoutHashStore(nodeVectors, links, types) {
     vh: ids.map((id) => (nodeVectors[id] && nodeVectors[id].hash) || null),
     links,
     iters: ITERS,
+    seed: SEED_GEN,
     // types change galaxy clustering, so they belong in the fingerprint;
     // omitted (undefined) when the caller has none -> byte-stable old hash
     types,
@@ -128,7 +144,7 @@ function prng(seedBuf) {
 // and cores repel each other harder, so each project keeps its own star
 // cluster while cross-galaxy sim links (cosine) still pull whole galaxies
 // together — galaxy distance then literally shows project relatedness.
-const GALAXY_PULL = 0.02; // member -> core drift per iteration
+const GALAXY_PULL = 0.04; // member -> core drift per iteration
 const CORE_REPEL = 4;     // extra repulsion multiplier between two cores
 
 function galaxiesOf(types) {
@@ -155,8 +171,8 @@ function membershipOf(ids, links, centers) {
 
 // --- force relaxation -------------------------------------------------------
 const REP = 25000;   // pairwise repulsion magnitude (f = REP / d^2)
-const GRAV = 0.02;   // pull toward origin (keeps far floaters from drifting)
-const SPRING = 0.08; // link stiffness
+const GRAV = 0.0025; // gentle drift toward origin so islands stay reachable without boxing
+const SPRING = 0.15; // link stiffness
 
 // Link rest length: real edges (w=1) pull tight at 60; sim links stretch
 // inversely with cosine strength (0.35 -> 130, 1.0 -> 60).
@@ -178,13 +194,24 @@ function computeLayout(ids, links, nodeVectors, types) {
 
   const pr = prng(crypto.createHash('sha1')
     .update(JSON.stringify([ids, links, ITERS])).digest());
-  const R0 = 70 * Math.cbrt(n);
+  const R0 = 70 * icbrt(n);
   const pos = new Map();
   for (const id of ids) {
-    // Box-Muller gaussian on a sphere-ish shell: deterministic per node
-    const u1 = pr() || 1e-9, u2 = pr(), u3 = pr(), u4 = pr();
-    const r = Math.sqrt(-2 * Math.log(u1)) % R0 + R0 * 0.3;
-    pos.set(id, [r * Math.cos(2 * Math.PI * u2), r * Math.sin(2 * Math.PI * u3), R0 * (u4 * 2 - 1)]);
+    // Uniform direction on a sphere by rejection (no sin/cos: libm rounding
+    // differs between V8 and Rust), radial shell spread by icbrt.
+    const u1 = pr() || 1e-9, u4 = pr();
+    let ux, uy, uz, r2;
+    do {
+      ux = 2 * pr() - 1; uy = 2 * pr() - 1; uz = 2 * pr() - 1;
+      r2 = ux * ux + uy * uy + uz * uz;
+    } while (r2 > 1 || r2 === 0);
+    const inv = 1 / Math.sqrt(r2);
+    const rad = R0 * (0.2 + 0.8 * icbrt(u1)) * (0.5 + u4);
+    pos.set(id, [
+      rad * (ux * inv),
+      rad * (uy * inv),
+      rad * (uz * inv),
+    ]);
   }
 
   const byId = new Map(ids.map((id, i) => [id, i]));
@@ -208,7 +235,7 @@ function computeLayout(ids, links, nodeVectors, types) {
   }
   for (let it = 0; it < ITERS; it++) {
     disp.fill(0);
-    const maxStep = 60 * (1 - it / ITERS) + 3;
+    const maxStep = 80 * (1 - it / ITERS) + 4;
     // repulsion (all pairs); two galaxy cores push apart CORE_REPEL times harder
     for (let i = 0; i < n; i++) {
       const pi = i * 3;
@@ -235,9 +262,10 @@ function computeLayout(ids, links, nodeVectors, types) {
     // gravity + integrate (move in-place inside arr for speed)
     for (let i = 0; i < n; i++) {
       const p = i * 3, a = arr[i];
-      a[0] += clampStep(disp[p], maxStep) - a[0] * GRAV;
-      a[1] += clampStep(disp[p + 1], maxStep) - a[1] * GRAV;
-      a[2] += clampStep(disp[p + 2], maxStep) - a[2] * GRAV;
+      const [sx, sy, sz] = clampVec(disp[p], disp[p + 1], disp[p + 2], maxStep);
+      a[0] += sx - a[0] * GRAV;
+      a[1] += sy - a[1] * GRAV;
+      a[2] += sz - a[2] * GRAV;
       const c = memberCore[i]; // galaxy drift: member eases toward its project core
       if (c >= 0) {
         const b = arr[c];
@@ -253,8 +281,12 @@ function computeLayout(ids, links, nodeVectors, types) {
   return { hash, positions };
 }
 
-function clampStep(v, max) {
-  return v > max ? max : v < -max ? -max : v;
+// Radial step cap: limit the displacement vector's magnitude, never per-axis
+// (per-axis would squash the cloud into a cube). Mirrors Rust clamp_vec3.
+function clampVec(dx, dy, dz, max) {
+  const mag = Math.sqrt(dx * dx + dy * dy + dz * dz);
+  if (mag > max && mag > 0) { const s = max / mag; return [dx * s, dy * s, dz * s]; }
+  return [dx, dy, dz];
 }
 
 module.exports = {

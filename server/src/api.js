@@ -74,6 +74,27 @@ function publicNode(n) {
   return copy;
 }
 
+// /api/graph is a topology payload: full node metadata (desc, timestamps,
+// extras) arrives per node via /api/node on hover/click. Keep `meta.project`
+// (library grouping) and a short desc preview (library row text); drop the rest.
+const GRAPH_DESC_PREVIEW = 140;
+function graphNode(n) {
+  const out = { id: n.id, type: n.type, label: n.label };
+  const meta = n.meta;
+  if (meta && typeof meta === 'object') {
+    const slim = {};
+    if (typeof meta.project === 'string') slim.project = meta.project;
+    if (typeof meta.desc === 'string' && meta.desc.trim()) {
+      slim.desc = meta.desc.trim().slice(0, GRAPH_DESC_PREVIEW);
+    }
+    if (Object.keys(slim).length) out.meta = slim;
+  }
+  return out;
+}
+function graphEdge(e) {
+  return { source: e.source, target: e.target, type: e.type, weight: e.weight };
+}
+
 // Path is decoded exactly once here. id segments must NOT be decoded again
 // (a literal '%' in a real node id is legitimate; second decode throws URIError).
 function requireStrings(body, keys) {
@@ -138,8 +159,8 @@ async function handle(req, res, url) {
       }
       if (cachedRev !== rev || !graphCacheJson) {
         graphCacheJson = JSON.stringify({
-          nodes: Object.values(s.nodes).map(publicNode),
-          edges: s.edges,
+          nodes: Object.values(s.nodes).map(graphNode),
+          edges: s.edges.map(graphEdge),
           notes: Object.values(s.notes),
           embedRev: embedRev(s),
           rev,

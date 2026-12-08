@@ -56,6 +56,7 @@
     "setup": "node bin/memhub.js setup",
     "test": "node test.js",
     "test:rust": "cargo test --manifest-path rust/Cargo.toml",
+    "test:parity": "node tools/parity.js",
     "bench": "node bench/run.mjs",
     "eval": "node eval/recall.js"
   },

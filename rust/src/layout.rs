@@ -19,6 +19,9 @@ pub const MIN_COS: f64 = 0.35;
 /// O(N^2) kNN pass; beyond this only real edges link.
 pub const MAX_NODES: usize = 2000;
 pub const ITERS: usize = 250;
+/// Bump when the seed or relaxation changes: part of the layout hash, so old
+/// cached coordinates are invalidated instead of served forever.
+pub const SEED_GEN: u32 = 3;
 
 const REP: f64 = 25000.0; // pairwise repulsion magnitude (f = REP / d^2)
 const GRAV: f64 = 0.0025; // gentle drift toward origin so islands stay reachable without boxing
@@ -45,7 +48,7 @@ pub struct Link {
 ///
 /// Vectors are rounded and not exactly unit length, so both norms are computed.
 /// Returns 0 when either vector has zero norm.
-pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
+pub fn cosine(a: &[f64], b: &[f64]) -> f64 {
     let mut dot = 0.0f64;
     let mut na = 0.0f64;
     let mut nb = 0.0f64;
@@ -70,7 +73,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
 /// are broken by id so runs are reproducible. `k == 0` and `max_nodes == 0`
 /// fall back to [`KNN_K`] and [`MAX_NODES`] like the JS `||` defaults.
 pub fn mutual_knn(
-    vectors: &BTreeMap<String, Vec<f32>>,
+    vectors: &BTreeMap<String, Vec<f64>>,
     k: usize,
     min_cos: f64,
     max_nodes: usize,
@@ -80,7 +83,7 @@ pub fn mutual_knn(
 
     // JS Object.entries order is insertion order; a BTreeMap gives sorted order,
     // which is the order the rest of this port (and the hash) assumes.
-    let entries: Vec<(&String, &Vec<f32>)> = vectors
+    let entries: Vec<(&String, &Vec<f64>)> = vectors
         .iter()
         .filter(|(id, v)| !id.is_empty() && !v.is_empty())
         .take(max_nodes)
@@ -151,7 +154,7 @@ pub fn mutual_knn(
 /// then descending weight.
 pub fn build_links(
     nodes: &BTreeSet<String>,
-    vectors: &BTreeMap<String, Vec<f32>>,
+    vectors: &BTreeMap<String, Vec<f64>>,
     edges: &[(String, String, f64)],
     k: usize,
     min_cos: f64,
@@ -230,7 +233,7 @@ pub fn build_links(
 /// written by hand in JS insertion order. Strings are escaped by serde_json,
 /// and numbers use a JS-compatible formatter (integrals print without `.0`).
 pub fn layout_hash(
-    node_vectors: &BTreeMap<String, Vec<f32>>,
+    node_vectors: &BTreeMap<String, Vec<f64>>,
     hashes: &BTreeMap<String, String>,
     links: &[Link],
     types: Option<&BTreeMap<String, String>>,
@@ -257,6 +260,8 @@ pub fn layout_hash(
     write_links_json(&mut s, links);
     s.push_str(",\"iters\":");
     s.push_str(&ITERS.to_string());
+    s.push_str(",\"seed\":");
+    s.push_str(&SEED_GEN.to_string());
     if let Some(t) = types {
         s.push_str(",\"types\":{");
         for (i, (id, ty)) in t.iter().enumerate() {
@@ -278,7 +283,7 @@ pub fn layout_hash(
 pub fn compute_layout(
     ids: &[String],
     links: &[Link],
-    node_vectors: &BTreeMap<String, Vec<f32>>,
+    node_vectors: &BTreeMap<String, Vec<f64>>,
     hashes: &BTreeMap<String, String>,
     types: Option<&BTreeMap<String, String>>,
 ) -> (String, BTreeMap<String, [f64; 3]>) {
@@ -368,21 +373,28 @@ pub fn compute_layout(
     }
     let mut pr = Mulberry32 { a: seed };
 
-    let r0 = 70.0 * (n as f64).cbrt();
+    let r0 = 70.0 * icbrt(n as f64);
     let mut pos = vec![0.0f64; n * 3];
     for i in 0..n {
-        // Uniform 3D spherical cloud (not axis-aligned box), four draws per node.
+        // Uniform direction on a sphere by rejection (no sin/cos: libm rounding
+        // differs between V8 and Rust), radial shell spread by icbrt.
         let u1 = pr.next().max(1e-9);
-        let u2 = pr.next();
-        let u3 = pr.next();
         let u4 = pr.next();
-        let theta = 2.0 * std::f64::consts::PI * u2;
-        let cos_phi = 2.0 * u3 - 1.0;
-        let sin_phi = (1.0 - cos_phi * cos_phi).max(0.0).sqrt();
-        let rad = r0 * (0.2 + 0.8 * u1.cbrt()) * (0.5 + u4);
-        pos[i * 3] = rad * sin_phi * theta.cos();
-        pos[i * 3 + 1] = rad * sin_phi * theta.sin();
-        pos[i * 3 + 2] = rad * cos_phi;
+        let (ux, uy, uz) = loop {
+            let x = 2.0 * pr.next() - 1.0;
+            let y = 2.0 * pr.next() - 1.0;
+            let z = 2.0 * pr.next() - 1.0;
+            let r2 = x * x + y * y + z * z;
+            if r2 > 1.0 || r2 == 0.0 {
+                continue;
+            }
+            let inv = 1.0 / r2.sqrt();
+            break (x * inv, y * inv, z * inv);
+        };
+        let rad = r0 * (0.2 + 0.8 * icbrt(u1)) * (0.5 + u4);
+        pos[i * 3] = rad * ux;
+        pos[i * 3 + 1] = rad * uy;
+        pos[i * 3 + 2] = rad * uz;
     }
 
     // --- relaxation ---------------------------------------------------------
@@ -568,6 +580,25 @@ fn rest_length(l: &Link) -> f64 {
         let t = ((w - MIN_COS) / (1.0 - MIN_COS)).max(0.0);
         130.0 - 70.0 * t
     }
+}
+
+/// Cube root via the same fixed binary search as JS `icbrt`: only +, *, / and
+/// comparisons, so every bit matches (libm `cbrt` differs by an ulp).
+fn icbrt(x: f64) -> f64 {
+    if !(x > 0.0) {
+        return 0.0;
+    }
+    let mut lo = 0.0f64;
+    let mut hi = if x > 1.0 { x } else { 1.0 };
+    for _ in 0..64 {
+        let mid = (lo + hi) / 2.0;
+        if mid * mid * mid < x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo + hi) / 2.0
 }
 
 fn clamp_vec3(dx: f64, dy: f64, dz: f64, max: f64) -> (f64, f64, f64) {
@@ -807,7 +838,7 @@ fn sha1_hex(data: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn map(pairs: &[(&str, &[f32])]) -> BTreeMap<String, Vec<f32>> {
+    fn map(pairs: &[(&str, &[f64])]) -> BTreeMap<String, Vec<f64>> {
         pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_vec()))
@@ -851,10 +882,10 @@ mod tests {
     #[test]
     fn layout_is_deterministic() {
         let vectors = map(&[
-            ("a", &[1.0f32, 0.0]),
-            ("b", &[0.9f32, 0.1]),
-            ("c", &[0.0f32, 1.0]),
-            ("p", &[0.5f32, 0.5]),
+            ("a", &[1.0f64, 0.0]),
+            ("b", &[0.9f64, 0.1]),
+            ("c", &[0.0f64, 1.0]),
+            ("p", &[0.5f64, 0.5]),
         ]);
         let nodes = nodes(&["a", "b", "c", "p"]);
         let edges = vec![
@@ -883,7 +914,7 @@ mod tests {
     // is source asc, target asc.
     #[test]
     fn links_are_deduped_with_real_first() {
-        let vectors = map(&[("a", &[1.0f32, 0.0]), ("b", &[0.9f32, 0.1])]);
+        let vectors = map(&[("a", &[1.0f64, 0.0]), ("b", &[0.9f64, 0.1])]);
         let nodes = nodes(&["a", "b"]);
         let edges = vec![
             ("b".to_string(), "a".to_string(), 2.0),
@@ -908,7 +939,7 @@ mod tests {
     // `source,target,w,real` field order and no `.0` on integral numbers.
     #[test]
     fn hash_matches_hand_checked_payload() {
-        let vectors = map(&[("a", &[1.0f32, 0.0])]);
+        let vectors = map(&[("a", &[1.0f64, 0.0])]);
         let hs = hashes(&[("a", "h1")]);
         let links = vec![
             Link {
@@ -934,7 +965,7 @@ mod tests {
             "\"links\":[",
             "{\"source\":\"a\",\"target\":\"b\",\"w\":1,\"real\":1},",
             "{\"source\":\"b\",\"target\":\"c\",\"w\":0.8,\"sim\":0.8}",
-            "],\"iters\":250,\"types\":{\"a\":\"project\"}}"
+            "],\"iters\":250,\"seed\":3,\"types\":{\"a\":\"project\"}}"
         );
         assert_eq!(
             sha1_hex(expected_payload.as_bytes())[..16].to_string(),
@@ -942,18 +973,15 @@ mod tests {
         );
 
         // `types` is omitted when absent.
-        let no_types = layout_hash(&vectors, &hs, &links, None);
         let expected_no_types = concat!(
             "{\"ids\":[\"a\"],\"vh\":[\"h1\"],",
             "\"links\":[",
             "{\"source\":\"a\",\"target\":\"b\",\"w\":1,\"real\":1},",
             "{\"source\":\"b\",\"target\":\"c\",\"w\":0.8,\"sim\":0.8}",
-            "],\"iters\":250}"
+            "],\"iters\":250,\"seed\":3}"
         );
-        assert_eq!(
-            sha1_hex(expected_no_types.as_bytes())[..16].to_string(),
-            no_types
-        );
+        let hashed_no_types = layout_hash(&vectors, &hs, &links, None);
+        assert_eq!(sha1_hex(expected_no_types.as_bytes())[..16].to_string(), hashed_no_types);
     }
 
     // A project core and its attached members form a galaxy; coordinates stay
@@ -961,10 +989,10 @@ mod tests {
     #[test]
     fn galaxy_members_stay_finite() {
         let vectors = map(&[
-            ("p", &[1.0f32, 0.0, 0.0]),
-            ("m1", &[0.8f32, 0.2, 0.0]),
-            ("m2", &[0.7f32, 0.3, 0.0]),
-            ("far", &[0.0f32, 0.0, 1.0]),
+            ("p", &[1.0f64, 0.0, 0.0]),
+            ("m1", &[0.8f64, 0.2, 0.0]),
+            ("m2", &[0.7f64, 0.3, 0.0]),
+            ("far", &[0.0f64, 0.0, 1.0]),
         ]);
         let nodes = nodes(&["p", "m1", "m2", "far"]);
         let edges = vec![

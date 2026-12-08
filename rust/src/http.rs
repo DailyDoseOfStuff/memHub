@@ -521,24 +521,32 @@ impl App {
                 }
             }
         }
-        let nodes: Vec<PublicNodeRef<'_>> = g
+        let nodes: Vec<GraphNode<'_>> = g
             .data
             .nodes
             .values()
-            .map(|n| PublicNodeRef {
+            .map(|n| GraphNode {
                 id: &n.id,
                 kind: &n.kind,
                 label: &n.label,
-                meta: &n.meta,
-                created_at: &n.created_at,
-                updated_at: &n.updated_at,
-                extra: &n.extra,
+                meta: slim_meta(&n.meta),
+            })
+            .collect();
+        let edges: Vec<GraphEdge<'_>> = g
+            .data
+            .edges
+            .iter()
+            .map(|e| GraphEdge {
+                source: &e.source,
+                target: &e.target,
+                kind: &e.kind,
+                weight: e.weight,
             })
             .collect();
         let notes: Vec<&crate::model::Note> = g.data.notes.values().collect();
         let payload = GraphResponse {
             nodes,
-            edges: &g.data.edges,
+            edges,
             notes,
             embed_rev: embed_rev(&g),
             rev,
@@ -710,24 +718,54 @@ impl App {
 }
 
 #[derive(Serialize)]
-struct PublicNodeRef<'a> {
+struct GraphNode<'a> {
     id: &'a str,
     #[serde(rename = "type")]
     kind: &'a str,
     label: &'a str,
-    meta: &'a Value,
-    #[serde(rename = "createdAt")]
-    created_at: &'a str,
-    #[serde(rename = "updatedAt")]
-    updated_at: &'a str,
-    #[serde(flatten)]
-    extra: &'a crate::model::Extra,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    meta: Value,
+}
+
+#[derive(Serialize)]
+struct GraphEdge<'a> {
+    source: &'a str,
+    target: &'a str,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    weight: f64,
+}
+
+/// /api/graph stays a topology payload: full node metadata arrives per node via
+/// /api/node. Keep `meta.project` (library grouping) and a short desc preview.
+const GRAPH_DESC_PREVIEW: usize = 140;
+
+fn slim_meta(meta: &Value) -> Value {
+    let Some(obj) = meta.as_object() else {
+        return Value::Null;
+    };
+    let mut out = Map::new();
+    if let Some(project) = obj.get("project").and_then(|v| v.as_str()) {
+        out.insert("project".to_string(), Value::String(project.to_string()));
+    }
+    if let Some(desc) = obj.get("desc").and_then(|v| v.as_str()) {
+        let desc = desc.trim();
+        if !desc.is_empty() {
+            let preview: String = desc.chars().take(GRAPH_DESC_PREVIEW).collect();
+            out.insert("desc".to_string(), Value::String(preview));
+        }
+    }
+    if out.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(out)
+    }
 }
 
 #[derive(Serialize)]
 struct GraphResponse<'a> {
-    nodes: Vec<PublicNodeRef<'a>>,
-    edges: &'a [crate::model::Edge],
+    nodes: Vec<GraphNode<'a>>,
+    edges: Vec<GraphEdge<'a>>,
     notes: Vec<&'a crate::model::Note>,
     #[serde(rename = "embedRev")]
     embed_rev: Value,

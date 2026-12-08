@@ -44,7 +44,7 @@ fn sidecar_url() -> Option<String> {
 
 struct CacheEntry {
     at: Instant,
-    v: Vec<f32>,
+    v: Vec<f64>,
 }
 
 fn cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
@@ -52,7 +52,7 @@ fn cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn embed(text: &str) -> Option<Vec<f32>> {
+pub fn embed(text: &str) -> Option<Vec<f64>> {
     let url = sidecar_url()?;
     if text.is_empty() {
         return None;
@@ -80,7 +80,7 @@ pub fn embed(text: &str) -> Option<Vec<f32>> {
     Some(v)
 }
 
-fn post_embed(url: &str, text: &str) -> Option<Vec<f32>> {
+fn post_embed(url: &str, text: &str) -> Option<Vec<f64>> {
     let (host, port, path) = parse_url(url)?;
     let addr = format!("{}:{}", host, port);
     let mut stream = TcpStream::connect_timeout(&addr.parse().ok()?, Duration::from_millis(400)).ok()?;
@@ -103,9 +103,9 @@ fn post_embed(url: &str, text: &str) -> Option<Vec<f32>> {
         .or_else(|| v.get("vector"))
         .or_else(|| v.get("vectors").and_then(|x| x.get(0)))
         .and_then(|x| x.as_array())?;
-    let out: Vec<f32> = arr
+    let out: Vec<f64> = arr
         .iter()
-        .filter_map(|x| x.as_f64().map(|f| f as f32))
+        .filter_map(|x| x.as_f64())
         .collect();
     if out.is_empty() {
         None
