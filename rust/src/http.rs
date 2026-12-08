@@ -426,6 +426,21 @@ impl App {
             return Ok((200, json!({ "log": log })));
         }
 
+        // ---- graph intelligence and exports (JS reference engine only) ----
+        // The analysis functions are pure JS shared by REST, MCP and the CLI, so
+        // there is one implementation to keep correct. The Rust engine says so
+        // plainly instead of returning a bare 404 that looks like a bug.
+        if *method == Method::Get && is_js_only_path(path) {
+            return Ok((
+                501,
+                json!({
+                    "error": "not available on the Rust engine",
+                    "hint": "Run `memhub serve` with MEMHUB_ENGINE=node to serve this over HTTP, or use the `memhub analyze|god|communities|path|explain|query|export` CLI commands and the MCP tools, which read the store directly.",
+                    "path": path,
+                }),
+            ));
+        }
+
         Ok((404, json!({ "error": "not found" })))
     }
 
@@ -868,6 +883,21 @@ fn read_body(req: &mut Request) -> Result<Value, ApiError> {
         return Ok(Value::Object(Map::new()));
     }
     serde_json::from_slice(&buf).map_err(|_| ApiError::bad("invalid JSON"))
+}
+
+fn is_js_only_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/analyze"
+            | "/api/god"
+            | "/api/communities"
+            | "/api/surprising"
+            | "/api/cycles"
+            | "/api/path"
+            | "/api/explain"
+            | "/api/scope"
+            | "/api/export"
+    )
 }
 
 fn cors_origin() -> Header {

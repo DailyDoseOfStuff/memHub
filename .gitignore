@@ -4,3 +4,4 @@ server/data/
 *.tmp
 .data/
 rust/target/
+*.local.md

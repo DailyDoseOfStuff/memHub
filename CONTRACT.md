@@ -99,6 +99,7 @@ External consumers (do NOT remove endpoints these use):
 - `GET /api/scope?q=<text>&hops=1&limit=5` → `{ mode, hits, nodes, edges }` - ranked hits plus a bounded BFS subgraph (`hops` 0-2, at most 60 nodes).
 - `GET /api/export?format=json|html|svg|graphml|cypher|wiki|obsidian` → `json` default: `{ nodes, edges, notes, communities, godNodes }`; `html`/`svg`/`graphml`/`cypher` return the file body with the matching content type; `wiki`/`obsidian` return `{ "<file>.md": "<markdown>" }`. Deterministic: same store, same bytes.
 - Edges accept an optional `meta` object. `meta.confidence` is `EXTRACTED` (literal in the source or explicitly stored) or `INFERRED` (heuristic, e.g. word-usage links); absent means `EXTRACTED`.
+- The analysis and export routes above are served by the JS reference engine. The Rust engine (`memhubd serve`) answers them with `501` and a hint: use the CLI, the MCP tools, or `MEMHUB_ENGINE=node memhub serve`. Every other route in this section is implemented by both engines and must stay byte-compatible.
 
 ## MCP contract (tools exposed by server/src/mcp.js)
 

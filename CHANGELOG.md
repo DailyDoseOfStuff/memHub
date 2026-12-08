@@ -29,7 +29,8 @@ extraction quality. No schema break: older stores load unchanged.
 - `store.upsertEdge` accepts optional `meta`; `POST /api/edge` and the Rust
   engine pass it through, so confidence survives both engines.
 - MCP runs on the JS implementation so analysis tools are available whichever
-  engine serves HTTP. The Rust engine keeps the faster `serve` paths.
+  engine serves HTTP. The Rust engine keeps the faster `serve` paths and answers
+  the JS-only HTTP routes with `501` plus a hint (CLI, MCP or `MEMHUB_ENGINE=node`).
 - `memhub mcp` no longer delegates to the Rust binary.
 - Version 2.1.0 across `package.json`, the plugin manifests and `rust/Cargo.toml`.
 - `GET /api/health` reports the package version instead of a hardcoded string.

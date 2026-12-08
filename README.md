@@ -337,11 +337,14 @@ Highlights: `GET /api/graph`, `GET /api/node/:id`, `POST /api/node`,
 `GET /api/search?q=`, `GET /api/query/:id?hops=2`, `POST /api/backup`,
 `GET /api/log`, `POST /api/sessions`.
 
-Graph intelligence (JS server): `GET /api/analyze`, `GET /api/god?limit=`,
+Graph intelligence (JS reference engine): `GET /api/analyze`, `GET /api/god?limit=`,
 `GET /api/communities?limit=`, `GET /api/surprising?limit=`,
 `GET /api/cycles?limit=`, `GET /api/path?from=&to=`, `GET /api/explain?id=`,
 `GET /api/scope?q=&hops=1&limit=5`, and
 `GET /api/export?format=json|html|svg|graphml|cypher|wiki|obsidian`.
+The Rust engine answers these with `501` and a hint: the same data is available
+through the CLI and the MCP tools, and `MEMHUB_ENGINE=node memhub serve` serves
+them over HTTP.
 
 ## Design notes
 
