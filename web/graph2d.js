@@ -52,6 +52,15 @@
     return Math.pow(2, -10 * t) * Math.sin((t * 10 - 0.75) * ((2 * Math.PI) / 3)) + 1;
   }
 
+  // Semantic zoom tiers: 0 = macro (always visible), 1 = files/notes, 2 = symbols/variables
+  function nodeTier(n) {
+    const t = n && n.type;
+    if (t === 'project' || t === 'decision' || t === 'concept' || t === 'person' || t === 'session') return 0;
+    if (t === 'file' || t === 'note') return 1;
+    return 2; // function, variable, fine-grained elements
+  }
+  function clamp01(v) { return v <= 0 ? 0 : v >= 1 ? 1 : v; }
+
   function easeOutCubic(t) {
     return 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
   }
@@ -79,6 +88,8 @@
 
       // Camera state (world coords at screen center + zoom scale)
       this._cam = { x: 0, y: 0, k: 0.75 };
+      this._fitK = 0.75;
+      this._lastLodLabel = "";
       this._tween = null;
       this._fittedKey = null;
 
@@ -264,6 +275,7 @@
       const spanY = Math.max(200, maxY - minY + 140);
       const fitK = Math.min(this._width / spanX, this._height / spanY) * 0.92;
       const k = Math.max(0.06, Math.min(2.2, fitK));
+      this._fitK = k;
       if (animate) this._tweenCamera(cx, cy, k, 520);
       else {
         this._tween = null;
@@ -515,7 +527,11 @@
         for (let k = 0; k < mCount; k++) {
           const src = cl.members[k];
           const d = deg.get(src.id) || 0;
-          const rNode = src.type === 'project' ? 11 : Math.min(9.5, 4.2 + Math.sqrt(d) * 1.15);
+          const tier = nodeTier(src);
+          const rNode = src.type === 'project' ? 12.5
+            : tier === 0 ? Math.min(9.5, 6.2 + Math.sqrt(d) * 0.9)
+            : tier === 1 ? Math.min(7.2, 4.2 + Math.sqrt(d) * 0.75)
+            : Math.min(4.6, 2.3 + Math.sqrt(d) * 0.45);
           let x = cl.cx, y = cl.cy;
           if (k > 0) {
             while (idxInRing >= capInRing) {
@@ -535,6 +551,7 @@
             x,
             y,
             _r: rNode,
+            _tier: tier,
             _deg: d,
             _cluster: ci,
             _color: TYPE_COLORS[src.type] || cl.color,
@@ -616,6 +633,27 @@
       }
     }
 
+    _relZoom() {
+      return this._cam.k / Math.max(0.05, this._fitK);
+    }
+
+    _lodAlpha(n, relZ) {
+      if (!n || !n._vis) return 0;
+      if (n.id === this.selectedId || n.id === this._hoverId || this._nodeAnims.has(n.id) || this.focusedIds) return 1;
+      if (n._tier === 0) return 1; // Projects, decisions, concepts, people, sessions always visible
+      if (n._tier === 1) return clamp01((relZ - 0.52) / 0.30); // Files & notes fade out when zoomed far out
+      return clamp01((relZ - 0.92) / 0.36); // Functions & variables disappear first as you zoom out
+    }
+
+    _updateLodLabel(relZ) {
+      if (!this.handlers.onLodChange) return;
+      const lbl = relZ < 0.65 ? 'Big Picture' : relZ < 1.10 ? 'Files & Ideas' : 'All Details';
+      if (lbl !== this._lastLodLabel) {
+        this._lastLodLabel = lbl;
+        this.handlers.onLodChange(lbl);
+      }
+    }
+
     _draw(now) {
       const ctx = this._ctx;
       const W = this._width, H = this._height, dpr = this._dpr;
@@ -661,6 +699,8 @@
       }
 
       // Active highlight set (selected or hovered node + its immediate neighbors)
+      const relZ = this._relZoom();
+      this._updateLodLabel(relZ);
       const activeId = this._hoverId || this.selectedId;
       const activeNbrs = activeId ? (this._adj.get(activeId) || null) : null;
 
@@ -671,6 +711,9 @@
         const e = this._edges[i];
         const s = e._s, t = e._t;
         if (!s._vis || !t._vis) continue;
+        const sa = this._lodAlpha(s, relZ), ta = this._lodAlpha(t, relZ);
+        const edgeLod = Math.min(sa, ta);
+        if (edgeLod < 0.06) continue;
         if (Math.max(s.x, t.x) < viewMinX || Math.min(s.x, t.x) > viewMaxX ||
             Math.max(s.y, t.y) < viewMinY || Math.min(s.y, t.y) > viewMaxY) continue;
 
@@ -720,7 +763,8 @@
 
       // 3. Nodes + arrival ripple animations
       for (const n of this._nodes) {
-        if (!n._vis) continue;
+        const lodA = this._lodAlpha(n, relZ);
+        if (lodA < 0.05) continue;
         if (n.x + 24 < viewMinX || n.x - 24 > viewMaxX || n.y + 24 < viewMinY || n.y - 24 > viewMaxY) continue;
 
         const isSel = n.id === this.selectedId;
@@ -747,7 +791,9 @@
           }
         }
 
-        const r = Math.max(1.5, n._r * scale);
+        const r = Math.max(1.2, n._r * scale * (0.45 + 0.55 * lodA));
+        ctx.save();
+        ctx.globalAlpha = lodA;
         // Subtle glow for projects, hovered, selected, or newly added nodes
         if (n.type === 'project' || isSel || isHov || anim) {
           ctx.fillStyle = hexToRgba(n._color, isSel || isHov ? 0.32 : 0.20);
@@ -766,6 +812,7 @@
           ctx.lineWidth = Math.max(1.4, 2 * invK);
           ctx.stroke();
         }
+        ctx.restore();
       }
 
       // 4. Cluster titles (always readable, scaled cleanly)
@@ -791,7 +838,7 @@
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
         for (const n of this._nodes) {
-          if (!n._vis) continue;
+          if (this._lodAlpha(n, relZ) < 0.45) continue;
           if (n.x < viewMinX || n.x > viewMaxX || n.y < viewMinY || n.y > viewMaxY) continue;
           const important = n.id === this.selectedId || n.id === this._hoverId || n.type === 'project' || n._deg >= 12 || this._nodeAnims.has(n.id);
           if (!showAllLabels && !important) continue;
@@ -810,7 +857,7 @@
       while (step > 120) step /= 2;
       const offX = ((W / 2 - cam.x * cam.k) % step + step) % step;
       const offY = ((H / 2 - cam.y * cam.k) % step + step) % step;
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.12)';
+      ctx.fillStyle = 'rgba(167, 139, 250, 0.09)';
       for (let x = offX; x < W; x += step) {
         for (let y = offY; y < H; y += step) {
           ctx.fillRect(x, y, 1.5, 1.5);
@@ -833,8 +880,9 @@
       const w = this._screenToWorld(clientX, clientY);
       const pad = 6 / Math.max(0.1, this._cam.k);
       let best = null, bestD2 = Infinity;
+      const relZ = this._relZoom();
       for (const n of this._nodes) {
-        if (!n._vis) continue;
+        if (this._lodAlpha(n, relZ) < 0.12) continue;
         const r = n._r + pad;
         const dx = n.x - w.x, dy = n.y - w.y;
         const d2 = dx * dx + dy * dy;

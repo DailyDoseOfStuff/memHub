@@ -869,6 +869,10 @@
         forceGraph.focusNeighborhood(r.subgraph, node.id);
         selectNode(node.id);
       },
+      onLodChange: (label) => {
+        const el = $('lod-badge');
+        if (el && label) el.textContent = label;
+      },
     };
     graph3d = new window.ForceGraph($('graph-3d'), handlers);
     if (graph3d.setCameraMode) graph3d._cameraMode = camMode;
@@ -907,17 +911,53 @@
       applyGraphFilter();
     });
 
+    const searchWrap = $('search-wrap');
+    const menuPopup = $('menu-popup');
+    const toggleSearchPop = (force) => {
+      if (!searchWrap) return;
+      const open = force !== undefined ? force : searchWrap.classList.contains('hidden');
+      searchWrap.classList.toggle('hidden', !open);
+      if (open && menuPopup) menuPopup.classList.add('hidden');
+      if (open) { const inp = $('search-input'); if (inp) { inp.focus(); inp.select(); } }
+    };
+    const toggleMenuPop = (force) => {
+      if (!menuPopup) return;
+      const open = force !== undefined ? force : menuPopup.classList.contains('hidden');
+      menuPopup.classList.toggle('hidden', !open);
+      if (open && searchWrap) searchWrap.classList.add('hidden');
+    };
+    const spb = $('search-pop-btn');
+    if (spb) spb.addEventListener('click', (e) => { e.stopPropagation(); toggleSearchPop(); });
+    const mpb = $('menu-pop-btn');
+    if (mpb) mpb.addEventListener('click', (e) => { e.stopPropagation(); toggleMenuPop(); });
+    const tb = $('token-bar');
+    if (tb) tb.addEventListener('click', () => { toggleMenuPop(false); modalDashboard(); });
+    const lob = $('library-open-btn');
+    if (lob) lob.addEventListener('click', () => {
+      const lib = $('library');
+      const gone = lib.classList.toggle('collapsed');
+      $('library-collapse').textContent = gone ? '«' : '»';
+      localStorage.setItem('memhub-library', gone ? 'hidden' : 'open');
+    });
+
     $('search-input').addEventListener('input', onSearchInput);
     $('search-input').addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { e.target.value = ''; $('search-results').classList.add('hidden'); }
+      if (e.key === 'Escape') { e.target.value = ''; $('search-results').classList.add('hidden'); toggleSearchPop(false); }
     });
     document.addEventListener('click', (e) => {
       const sw = $('search-wrap');
-      if (!sw || !sw.contains(e.target)) $('search-results').classList.add('hidden');
+      const mp = $('menu-popup');
+      if (sw && !sw.contains(e.target) && e.target !== $('search-pop-btn')) {
+        $('search-results').classList.add('hidden');
+        sw.classList.add('hidden');
+      }
+      if (mp && !mp.contains(e.target) && e.target !== $('menu-pop-btn')) {
+        mp.classList.add('hidden');
+      }
     });
 
     $('add-node-btn').addEventListener('click', modalAddNode);
-    $('dashboard-btn').addEventListener('click', modalDashboard);
+    $('dashboard-btn').addEventListener('click', () => { toggleMenuPop(false); modalDashboard(); });
     $('modal-overlay').addEventListener('click', (e) => { if (e.target === $('modal-overlay')) closeModal(); });
     $('graph-select').addEventListener('change', (e) => { switchGraph(e.target.value); });
     $('library-search').addEventListener('input', (e) => {
@@ -928,15 +968,15 @@
     $('library-collapse').addEventListener('click', () => {
       const lib = $('library');
       const gone = lib.classList.toggle('collapsed');
-      $('library-collapse').textContent = gone ? '\u00BB' : '\u00AB';
+      $('library-collapse').textContent = gone ? '\u00AB' : '\u00BB';
       localStorage.setItem('memhub-library', gone ? 'hidden' : 'open');
     });
     if (localStorage.getItem('memhub-library') === 'hidden') {
       $('library').classList.add('collapsed');
-      $('library-collapse').textContent = '\u00BB';
+      $('library-collapse').textContent = '\u00AB';
     }
-    $('stats-btn').addEventListener('click', modalStats);
-    $('log-btn').addEventListener('click', modalLog);
+    $('stats-btn').addEventListener('click', () => { toggleMenuPop(false); modalStats(); });
+    $('log-btn').addEventListener('click', () => { toggleMenuPop(false); modalLog(); });
     $('backup-btn').addEventListener('click', async () => {
       if (graphReadOnly) return toast('All projects is read-only', true);
       const r = await api('/api/backup', { method: 'POST' });
@@ -958,7 +998,7 @@
       const ae = document.activeElement;
       if (e.key === '/' && !(ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName))) {
         e.preventDefault();
-        $('search-input').focus();
+        toggleSearchPop(true);
       }
       if (!(ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName)) && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.key === 'v' || e.key === 'V') applyViewMode(viewMode === '3d' ? '2d' : '3d');

@@ -23,6 +23,13 @@
   // graphify Tableau-10 community palette (exporters/base.py COMMUNITY_COLORS)
   const PALETTE = ['#4E79A7', '#F28E2B', '#E15759', '#76B7B2', '#59A14F', '#EDC948', '#B07AA1', '#FF9DA7', '#9C755F', '#BAB0AC'];
   const communityColor = (i) => PALETTE[Math.abs(i) % PALETTE.length];
+  function nodeTier(n) {
+    const t = n && n.type;
+    if (t === 'project' || t === 'decision' || t === 'concept' || t === 'person' || t === 'session') return 0;
+    if (t === 'file' || t === 'note') return 1;
+    return 2;
+  }
+  function clamp01(v) { return v <= 0 ? 0 : v >= 1 ? 1 : v; }
   const fmtVal = (v) => (typeof v === 'number' ? (Math.round(v * 100) / 100).toString() : null);
   const nowMs = () => (root.performance && root.performance.now) ? root.performance.now() : Date.now();
   function recordPerf(name, ms, extra) {
@@ -206,6 +213,9 @@
       this._active = true;
       this._nodeAnims = new Map();   // id -> { start, dur, ring }
       this._animRaf = null;
+      this._bounds = null;
+      this._lastLodAt = 0;
+      this._lastLodLabel = '';
 
       this.kg = new root.ForceGraph3D(container);
       // transparent canvas: the nebula/starfield depth lives in CSS behind it
@@ -243,6 +253,7 @@
           ctl.autoRotate = true;
           ctl.autoRotateSpeed = 0.22;
           ctl.addEventListener('start', () => { ctl.autoRotate = false; });
+          ctl.addEventListener('change', () => { this._onCameraChangeLod(); });
         }
       } catch {}
       this._resize = () => {
@@ -464,7 +475,8 @@
       }
       dists.sort();
       const radius = dists[Math.floor(dists.length * 0.96)] || dists[dists.length - 1] || 180;
-      return { cx, cy, cz, radius: Math.max(80, radius) };
+      this._bounds = { cx, cy, cz, radius: Math.max(80, radius) };
+      return this._bounds;
     }
 
     _applyCameraMode(animate) {
@@ -507,6 +519,7 @@
       if (!nodes || !nodes.length) return;
       this._fittedKey = this._graphKey;
       this._applyCameraMode(true);
+      setTimeout(() => this._applyBatchLod(), 800);
     }
 
     setCameraMode(mode) {
@@ -841,14 +854,20 @@
       const imArr = new Float32Array(N * 16);
       const icArr = new Float32Array(N * 3);
       const radii = new Float32Array(N);
+      const tiers = new Uint8Array(N);
       const pickData = new Float32Array(N * 4);
       const col = new THREE.Color();
 
       for (let i = 0; i < N; i++) {
         const n = nodes[i];
-        const val = n._proj ? 9 : 2.2 + Math.sqrt(n._deg || 0) * 1.1;
+        const tier = nodeTier(n);
+        const val = n._proj ? 14
+          : tier === 0 ? 5.2 + Math.sqrt(n._deg || 0) * 1.1
+          : tier === 1 ? 2.6 + Math.sqrt(n._deg || 0) * 0.7
+          : 0.85 + Math.sqrt(n._deg || 0) * 0.3;
         const r = Math.cbrt(val) * NODE_REL_SIZE;
         radii[i] = r;
+        tiers[i] = tier;
         const off = i * 16;
         imArr[off] = r; imArr[off + 5] = r; imArr[off + 10] = r; imArr[off + 15] = 1;
         imArr[off + 12] = n.x || 0; imArr[off + 13] = n.y || 0; imArr[off + 14] = n.z || 0;
@@ -915,7 +934,7 @@
       this._batch = {
         group, nodeMesh, linkSegs, sphereGeo, nodeMat, linkGeo, linkMat,
         imArr, imAttr, posArr, posAttr, colArr, colAttr,
-        nodes, idxById, radii, pickData, visMask: new Uint8Array(N),
+        nodes, idxById, radii, tiers, pickData, visMask: new Uint8Array(N), lodMask: new Uint8Array(N),
         validM, srcIdx, tgtIdx, linkColTemplate,
         raycaster: new THREE.Raycaster(),
       };
@@ -937,18 +956,20 @@
         imArr[off] = r; imArr[off + 5] = r; imArr[off + 10] = r;
         imArr[off + 12] = x; imArr[off + 13] = y; imArr[off + 14] = z;
       }
+      b.lodMask.set(visMask);
       imAttr.needsUpdate = true;
+      this._applyBatchLod();
       this._syncBatchLinks();
     }
 
     _syncBatchLinks() {
       const b = this._batch;
       if (!b) return;
-      const { validM, srcIdx, tgtIdx, visMask, pickData, posArr, colArr, linkColTemplate, posAttr, colAttr, linkGeo } = b;
+      const { validM, srcIdx, tgtIdx, visMask, lodMask, pickData, posArr, colArr, linkColTemplate, posAttr, colAttr, linkGeo } = b;
       let k = 0;
       for (let j = 0; j < validM; j++) {
         const si = srcIdx[j], ti = tgtIdx[j];
-        if (!visMask[si] || !visMask[ti]) continue;
+        if (!visMask[si] || !visMask[ti] || !lodMask[si] || !lodMask[ti]) continue;
         const sp = si * 4, tp = ti * 4;
         posArr[k] = pickData[sp];     posArr[k + 1] = pickData[sp + 1]; posArr[k + 2] = pickData[sp + 2];
         posArr[k + 3] = pickData[tp]; posArr[k + 4] = pickData[tp + 1]; posArr[k + 5] = pickData[tp + 2];
@@ -961,6 +982,63 @@
       posAttr.needsUpdate = true;
       colAttr.needsUpdate = true;
       linkGeo.setDrawRange(0, k / 3);
+    }
+
+    _onCameraChangeLod() {
+      if (!this._active || !this._batched || !this._batch) return;
+      const now = nowMs();
+      if (now - this._lastLodAt < 55) return;
+      this._lastLodAt = now;
+      this._applyBatchLod();
+    }
+
+    _applyBatchLod() {
+      const b = this._batch;
+      if (!b || !this.kg) return;
+      const cam = typeof this.kg.camera === 'function' ? this.kg.camera() : null;
+      const bounds = this._bounds || this._computeBounds();
+      if (!cam || !bounds) return;
+      const dx = cam.position.x - bounds.cx;
+      const dy = cam.position.y - bounds.cy;
+      const dz = cam.position.z - bounds.cz;
+      const camDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      const distRatio = camDist / Math.max(80, bounds.radius);
+
+      // Zoom-out semantic LOD:
+      //   distRatio <= 1.25  -> All Details (tier 0, 1, 2)
+      //   1.25 < ratio <= 2.05 -> Files & Ideas (tier 2 functions/variables disappear)
+      //   ratio > 2.05       -> Big Picture (tier 1 files/notes also disappear; only projects/concepts/decisions remain)
+      const t2Scale = clamp01(1 - (distRatio - 1.10) / 0.45);
+      const t1Scale = clamp01(1 - (distRatio - 1.80) / 0.55);
+
+      const lbl = t1Scale < 0.2 ? 'Big Picture' : t2Scale < 0.2 ? 'Files & Ideas' : 'All Details';
+      if (this.handlers.onLodChange && lbl !== this._lastLodLabel) {
+        this._lastLodLabel = lbl;
+        this.handlers.onLodChange(lbl);
+      }
+
+      const { nodes, radii, tiers, imArr, imAttr, visMask, lodMask } = b;
+      let linksDirty = false;
+      for (let i = 0; i < nodes.length; i++) {
+        if (!visMask[i]) {
+          if (lodMask[i] !== 0) { lodMask[i] = 0; linksDirty = true; }
+          continue;
+        }
+        const n = nodes[i];
+        const pinned = n.id === this.selectedId || this._nodeAnims.has(n.id) || this.focusedIds;
+        let s = 1;
+        if (!pinned) {
+          if (tiers[i] === 2) s = t2Scale;
+          else if (tiers[i] === 1) s = t1Scale;
+        }
+        const alive = s >= 0.08 ? 1 : 0;
+        if (lodMask[i] !== alive) { lodMask[i] = alive; linksDirty = true; }
+        const r = alive ? radii[i] * (0.35 + 0.65 * s) : 0;
+        const off = i * 16;
+        imArr[off] = r; imArr[off + 5] = r; imArr[off + 10] = r;
+      }
+      imAttr.needsUpdate = true;
+      if (linksDirty) this._syncBatchLinks();
     }
 
     _applyBatchVisibility() {
@@ -994,10 +1072,10 @@
       const { origin, direction } = b.raycaster.ray;
       const ox = origin.x, oy = origin.y, oz = origin.z;
       const rx = direction.x, ry = direction.y, rz = direction.z;
-      const { nodes, pickData, visMask } = b;
+      const { nodes, pickData, visMask, lodMask } = b;
       let bestIdx = -1, bestT = Infinity;
       for (let i = 0; i < nodes.length; i++) {
-        if (!visMask[i]) continue;
+        if (!visMask[i] || !lodMask[i]) continue;
         const p = i * 4;
         const px = pickData[p], py = pickData[p + 1], pz = pickData[p + 2], r = pickData[p + 3] * 1.25;
         const dx = px - ox, dy = py - oy, dz = pz - oz;
