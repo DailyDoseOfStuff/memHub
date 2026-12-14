@@ -42,7 +42,7 @@ Both engines implement the same rules; the Rust engine is the primary path when
 its release binary exists.
 
 - **Storage.** Rust: `<data>/graphs/<key>/store.json` (durable JSON) and
-  `store.bin` (fast bincode cache, rewritten after JSON). Registry:
+  `store.bin` (CBOR snapshot written on every save; JSON is re-exported at most every 30s). Registry:
   `<data>/graphs.json`. On first run a legacy `<data>/store.json` is copied to
   `graphs/default/store.json`. JS keeps the single `store.json`.
 - **Keys** are lowercase `[a-z0-9_-]`, max 64 chars. `default` is the explicit

@@ -1017,12 +1017,17 @@
     }, 2500);
   }
 
+  let lastSaveError = null; // toast a disk-save failure once, not every poll
   async function pollHealth() {
     if (document.hidden) return;
     try {
-      await fetch(apiUrl('/api/health'));
-      $('conn-dot').className = 'dot on';
-      $('conn-dot').title = 'connected';
+      const res = await fetch(apiUrl('/api/health'));
+      const h = res.ok ? await res.json().catch(() => ({})) : {};
+      const saveErr = h.saveError || null;
+      $('conn-dot').className = saveErr ? 'dot off' : 'dot on';
+      $('conn-dot').title = saveErr ? `connected, but not saving to disk: ${saveErr}` : 'connected';
+      if (saveErr && saveErr !== lastSaveError) toast(`Not saving to disk: ${saveErr}`, true);
+      lastSaveError = saveErr;
     } catch {
       $('conn-dot').className = 'dot off';
       $('conn-dot').title = 'offline';

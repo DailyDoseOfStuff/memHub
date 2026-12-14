@@ -59,8 +59,12 @@ impl Manager {
         fs::create_dir_all(&target_dir)
             .map_err(|e| ApiError::new(500, format!("migration mkdir failed: {}", e)))?;
         let target = target_dir.join("store.json");
-        fs::copy(&legacy, &target)
-            .map_err(|e| ApiError::new(500, format!("legacy store copy failed: {}", e)))?;
+        // Never overwrite a migrated graph: if graphs.json was lost or deleted
+        // after an earlier migration, the old top-level store.json is stale.
+        if !target.exists() && !target_dir.join("store.bin").exists() {
+            fs::copy(&legacy, &target)
+                .map_err(|e| ApiError::new(500, format!("legacy store copy failed: {}", e)))?;
+        }
         let mut reg = Registry::default();
         reg.graphs.insert(
             registry::DEFAULT_KEY.to_string(),
@@ -129,7 +133,7 @@ impl Manager {
         };
         if use_bin {
             if let Ok(raw) = fs::read(&bin_path) {
-                if let Ok(mut d) = bincode::deserialize::<StoreData>(&raw) {
+                if let Ok(mut d) = ciborium::from_reader::<StoreData, _>(raw.as_slice()) {
                     d.ensure_defaults();
                     return Ok(d);
                 }
@@ -203,8 +207,10 @@ impl Manager {
                 return Ok(c.1);
             }
         }
-        let mut merged = StoreData::default();
-        merged.version = 1;
+        let mut merged = StoreData {
+            version: 1,
+            ..Default::default()
+        };
         let mut seen_edges = std::collections::HashSet::new();
         let mut seen_notes = std::collections::HashSet::new();
         for (_, arc) in &stores {
@@ -212,18 +218,15 @@ impl Manager {
             for (id, n) in &g.data.nodes {
                 match merged.nodes.get(id) {
                     Some(old) if old.updated_at >= n.updated_at => {}
-                    Some(old) => {
+                    Some(old)
                         if old.embedding.as_ref().map(|e| e.at).unwrap_or(0)
-                            > n.embedding.as_ref().map(|e| e.at).unwrap_or(0)
-                        {
-                            let mut newer = n.clone();
-                            newer.embedding = old.embedding.clone();
-                            merged.nodes.insert(id.clone(), newer);
-                        } else {
-                            merged.nodes.insert(id.clone(), n.clone());
-                        }
+                            > n.embedding.as_ref().map(|e| e.at).unwrap_or(0) =>
+                    {
+                        let mut newer = n.clone();
+                        newer.embedding = old.embedding.clone();
+                        merged.nodes.insert(id.clone(), newer);
                     }
-                    None => {
+                    _ => {
                         merged.nodes.insert(id.clone(), n.clone());
                     }
                 }
@@ -339,54 +342,62 @@ impl Manager {
         }
     }
 
+    /// Persist a store. Never panics; a failure is logged once per distinct
+    /// error, kept in `save_error`, and leaves the store dirty so the background
+    /// saver retries instead of dropping the write.
     pub fn save(&self, s: &mut GraphStore, force_json: bool) {
         if s.cumulative {
             s.dirty = false;
             return;
         }
-        if let Err(e) = fs::create_dir_all(&s.dir) {
-            eprintln!("[memhub] save mkdir {}: {}", s.dir.display(), e);
-            return;
+        match self.persist(s, force_json) {
+            Ok(()) => {
+                if s.save_error.take().is_some() {
+                    eprintln!("[memhub] save {}: recovered", s.dir.display());
+                }
+                s.dirty = false;
+            }
+            Err(e) => {
+                if s.save_error.as_deref() != Some(e.as_str()) {
+                    eprintln!("[memhub] save {} failed: {}", s.dir.display(), e);
+                }
+                s.save_error = Some(e);
+                s.dirty = true;
+            }
         }
+    }
+
+    fn persist(&self, s: &mut GraphStore, force_json: bool) -> std::result::Result<(), String> {
+        fs::create_dir_all(&s.dir).map_err(|e| format!("mkdir: {}", e))?;
         let lock_path = s.dir.join(".write.lock");
         let lock = fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&lock_path);
-        let _guard = lock.ok().map(|f| {
+        let _guard = lock.ok().inspect(|f| {
             let _ = f.lock_exclusive();
-            f
         });
         let bin_tmp = s.dir.join("store.bin.tmp");
         let bin = s.dir.join("store.bin");
-        if let Ok(bytes) = bincode::serialize(&s.data) {
-            if let Ok(mut f) = fs::File::create(&bin_tmp) {
-                let ok = f.write_all(&bytes).and_then(|_| f.sync_all()).is_ok();
-                drop(f);
-                if ok {
-                    let _ = fs::rename(&bin_tmp, &bin);
-                    s.disk_stamp = paths::file_mtime(&bin);
-                }
-            }
-        }
+        // CBOR, not bincode: the model uses #[serde(flatten)], which bincode
+        // cannot encode, so every bincode save failed and nothing reached disk.
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&s.data, &mut bytes).map_err(|e| format!("encode store.bin: {}", e))?;
+        write_atomic(&bin_tmp, &bin, &bytes).map_err(|e| format!("store.bin: {}", e))?;
+        s.disk_stamp = paths::file_mtime(&bin);
         let should_json = force_json
             || (s.json_dirty && s.last_json_save.elapsed() >= Duration::from_secs(self.json_export_secs));
         if should_json {
+            let bytes = serde_json::to_vec(&s.data).map_err(|e| format!("encode store.json: {}", e))?;
             let json_tmp = s.dir.join("store.json.tmp");
-            if let Ok(bytes) = serde_json::to_vec(&s.data) {
-                if let Ok(mut f) = fs::File::create(&json_tmp) {
-                    let ok = f.write_all(&bytes).and_then(|_| f.sync_all()).is_ok();
-                    drop(f);
-                    if ok {
-                        let _ = fs::rename(&json_tmp, s.dir.join("store.json"));
-                        s.json_dirty = false;
-                        s.last_json_save = Instant::now();
-                    }
-                }
-            }
+            write_atomic(&json_tmp, &s.dir.join("store.json"), &bytes)
+                .map_err(|e| format!("store.json: {}", e))?;
+            s.json_dirty = false;
+            s.last_json_save = Instant::now();
         }
-        s.dirty = false;
+        Ok(())
     }
 
     pub fn start_saver(self: &Arc<Self>) {
@@ -420,6 +431,14 @@ impl Manager {
         self.save(&mut s, false);
         Ok(out)
     }
+}
+
+fn write_atomic(tmp: &Path, dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = fs::File::create(tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(tmp, dest)
 }
 
 /// Absolute path for a graph store, used by backup.
