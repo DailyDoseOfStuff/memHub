@@ -1,7 +1,7 @@
 /* Boot order matters: the 3d-force-graph UMD bundle uses window.THREE when it
    is present and only falls back to its inlined three subset otherwise. We load
    the full three module first so batching (InstancedMesh + LineSegments) is
-   available on large graphs. */
+   available across all graph sizes. */
 (function () {
   'use strict';
 
@@ -28,9 +28,10 @@
     try {
       await loadScript('/vendor/3d-force-graph.min.js');
       await loadScript('/graph3d.js');
+      await loadScript('/graph2d.js');
       await loadScript('/app.js');
     } catch (err) {
-      console.error('[memhub] failed to boot 3D graph', err);
+      console.error('[memhub] failed to boot graph UI', err);
     }
   }
 

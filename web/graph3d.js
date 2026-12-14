@@ -12,7 +12,7 @@
   // Above this node count the server layout is authoritative and we render via
   // a single InstancedMesh + LineSegments (2 WebGL draw calls instead of 40k+)
   // with zero d3 simulation ticks in the browser.
-  const LARGE_NODES = 1500;
+  const LARGE_NODES = 1; // Always use 2-draw-call GPU InstancedMesh + LineSegments when THREE is loaded
   const NODE_REL_SIZE = 4.4;
   const COORDS = ['x', 'y', 'z', 'vx', 'vy', 'vz'];
   // graphify-derived star-map palette: saturated type colours on deep navy
@@ -202,6 +202,10 @@
       this._hoverDetailId = null;
       this._hoverDetail = new Map(); // node id -> /api/node detail (hover dwell cache)
       this._fittedKey = null;        // graph key whose layout the camera already framed
+      this._cameraMode = 'center';   // 'center' (inside-out) | 'overview' (orbit outside)
+      this._active = true;
+      this._nodeAnims = new Map();   // id -> { start, dur, ring }
+      this._animRaf = null;
 
       this.kg = new root.ForceGraph3D(container);
       // transparent canvas: the nebula/starfield depth lives in CSS behind it
@@ -237,7 +241,7 @@
         this._ctl = ctl;
         if (ctl && typeof ctl.addEventListener === 'function') {
           ctl.autoRotate = true;
-          ctl.autoRotateSpeed = 0.35;
+          ctl.autoRotateSpeed = 0.22;
           ctl.addEventListener('start', () => { ctl.autoRotate = false; });
         }
       } catch {}
@@ -438,40 +442,197 @@
       }
     }
 
-    // Frame the whole layout once per graph. The spherical seed is much wider
-    // than the old cube, so the default camera distance leaves most of it off
-    // screen. Batched mode keeps nodes outside three's graphData, so zoomToFit
-    // cannot see them; compute the bounds here instead.
-    _fitOnce() {
-      if (this._fittedKey === this._graphKey) return;
-      if (!this._sv || !this._sv.positions) return; // frame the real layout, not the placeholder
-      const nodes = this._batch ? this._batch.nodes : null;
-      if (!nodes || !nodes.length) return;
-      let sx = 0, sy = 0, sz = 0;
-      for (const n of nodes) { sx += n.x || 0; sy += n.y || 0; sz += n.z || 0; }
-      const cx = sx / nodes.length, cy = sy / nodes.length, cz = sz / nodes.length;
-      const dists = new Float64Array(nodes.length);
-      for (let i = 0; i < nodes.length; i++) {
-        const n = nodes[i];
+    // Frame the layout once per graph: 'center' places the viewer inside the
+    // middle of the constellation looking outward (never boxed into a cube);
+    // 'overview' orbits from outside to frame the full 97th-percentile cloud.
+    _computeBounds() {
+      const nodes = this._batch ? this._batch.nodes : [...this._nodesById.values()];
+      if (!nodes || !nodes.length) return null;
+      let sx = 0, sy = 0, sz = 0, count = 0;
+      for (const n of nodes) {
+        if (!Number.isFinite(n.x)) continue;
+        sx += n.x || 0; sy += n.y || 0; sz += n.z || 0; count++;
+      }
+      if (!count) return null;
+      const cx = sx / count, cy = sy / count, cz = sz / count;
+      const dists = new Float64Array(count);
+      let k = 0;
+      for (const n of nodes) {
+        if (!Number.isFinite(n.x)) continue;
         const dx = (n.x || 0) - cx, dy = (n.y || 0) - cy, dz = (n.z || 0) - cz;
-        dists[i] = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        dists[k++] = Math.sqrt(dx * dx + dy * dy + dz * dz);
       }
       dists.sort();
-      // 97th percentile: the farthest few nodes are sparse outliers and would
-      // shrink the whole cloud to a dot.
-      const radius = dists[Math.floor(dists.length * 0.97)] || dists[dists.length - 1];
-      if (!Number.isFinite(radius) || radius <= 0) return;
-      this._fittedKey = this._graphKey;
+      const radius = dists[Math.floor(dists.length * 0.96)] || dists[dists.length - 1] || 180;
+      return { cx, cy, cz, radius: Math.max(80, radius) };
+    }
+
+    _applyCameraMode(animate) {
+      const b = this._computeBounds();
+      if (!b) return;
+      const { cx, cy, cz, radius } = b;
+      const dur = animate ? 750 : 0;
       const cam = this.kg.camera();
-      const fov = ((cam && cam.fov) || 50) * Math.PI / 180;
-      const aspect = (cam && cam.aspect) || window.innerWidth / Math.max(1, window.innerHeight);
-      const fitH = radius / Math.sin(fov / 2);
-      const fitW = radius / Math.sin(Math.atan(Math.tan(fov / 2) * aspect));
-      const dist = Math.max(fitH, fitW) * 1.05;
-      try {
-        this.kg.cameraPosition({ x: cx, y: cy, z: cz + dist }, { x: cx, y: cy, z: cz }, 700);
-        this._wake(1800); // keep the loop alive until the camera tween ends
-      } catch {}
+      if (this._cameraMode === 'center') {
+        // Inside-out viewpoint from the center of the graph looking outward
+        if (cam) { cam.fov = 72; cam.near = 0.5; cam.far = Math.max(20000, radius * 20); cam.updateProjectionMatrix(); }
+        if (this._ctl) { this._ctl.minDistance = 2; this._ctl.maxDistance = radius * 6; }
+        const offset = Math.max(10, Math.min(28, radius * 0.06));
+        try {
+          this.kg.cameraPosition(
+            { x: cx, y: cy + offset * 0.25, z: cz + offset },
+            { x: cx, y: cy, z: cz - radius * 0.28 },
+            dur
+          );
+          this._wake(dur + 1100);
+        } catch {}
+      } else {
+        if (cam) { cam.fov = 52; cam.near = 1; cam.far = Math.max(20000, radius * 20); cam.updateProjectionMatrix(); }
+        if (this._ctl) { this._ctl.minDistance = 10; this._ctl.maxDistance = radius * 8; }
+        const fov = ((cam && cam.fov) || 52) * Math.PI / 180;
+        const aspect = (cam && cam.aspect) || (this._container.clientWidth || window.innerWidth) / Math.max(1, this._container.clientHeight || window.innerHeight);
+        const fitH = radius / Math.sin(fov / 2);
+        const fitW = radius / Math.sin(Math.atan(Math.tan(fov / 2) * aspect));
+        const dist = Math.max(fitH, fitW) * 1.08;
+        try {
+          this.kg.cameraPosition({ x: cx, y: cy + radius * 0.14, z: cz + dist }, { x: cx, y: cy, z: cz }, dur);
+          this._wake(dur + 1100);
+        } catch {}
+      }
+    }
+
+    _fitOnce() {
+      if (this._fittedKey === this._graphKey) return;
+      const nodes = this._batch ? this._batch.nodes : [...this._nodesById.values()];
+      if (!nodes || !nodes.length) return;
+      this._fittedKey = this._graphKey;
+      this._applyCameraMode(true);
+    }
+
+    setCameraMode(mode) {
+      this._cameraMode = mode === 'overview' ? 'overview' : 'center';
+      this._applyCameraMode(true);
+    }
+
+    recenter() {
+      this._applyCameraMode(true);
+    }
+
+    setActive(active) {
+      this._active = !!active;
+      if (this._active) {
+        this._resize();
+        this.resume();
+        if (this._engineIdle) this._idleSoon(1200);
+      } else {
+        this._hideTooltip();
+        this._pauseNow();
+      }
+    }
+
+    // Animate newly added nodes with elastic pop-in + expanding 3D pulse ring
+    notifyAdded(addedNodeIds) {
+      if (!addedNodeIds || !addedNodeIds.length) return;
+      const THREE = getThree();
+      const scene = this.kg && typeof this.kg.scene === 'function' ? this.kg.scene() : null;
+      const t = nowMs();
+      for (const id of addedNodeIds) {
+        const n = this._nodesById.get(id);
+        let ring = null;
+        if (THREE && scene && n && Number.isFinite(n.x)) {
+          try {
+            const geo = new THREE.RingGeometry(0.82, 1.0, 28);
+            const mat = new THREE.MeshBasicMaterial({
+              color: new THREE.Color(n._color || '#38bdf8'),
+              side: THREE.DoubleSide,
+              transparent: true,
+              opacity: 0.9,
+              depthWrite: false,
+            });
+            ring = new THREE.Mesh(geo, mat);
+            ring.position.set(n.x || 0, n.y || 0, n.z || 0);
+            scene.add(ring);
+          } catch { ring = null; }
+        }
+        this._nodeAnims.set(id, { start: t, dur: 1750, ring });
+      }
+      if (this._active) {
+        this.resume();
+        this._startAnimLoop();
+      }
+    }
+
+    _startAnimLoop() {
+      if (this._animRaf) return;
+      const tick = () => {
+        this._animRaf = null;
+        if (!this._nodeAnims.size || !this._active) return;
+        const now = nowMs();
+        const b = this._batch;
+        const cam = this.kg && typeof this.kg.camera === 'function' ? this.kg.camera() : null;
+        const scene = this.kg && typeof this.kg.scene === 'function' ? this.kg.scene() : null;
+        let touched = false;
+
+        for (const [id, anim] of this._nodeAnims) {
+          const p = Math.min(1, (now - anim.start) / anim.dur);
+          // Elastic pop-in scale for batched node instance
+          if (b && b.idxById.has(id)) {
+            const idx = b.idxById.get(id);
+            if (b.visMask[idx]) {
+              const ep = Math.min(1, p * 1.45);
+              const elastic = ep >= 1 ? 1 : (Math.pow(2, -10 * ep) * Math.sin((ep * 10 - 0.75) * ((2 * Math.PI) / 3)) + 1);
+              const r = Math.max(0.1, b.radii[idx] * elastic);
+              const off = idx * 16;
+              b.imArr[off] = r; b.imArr[off + 5] = r; b.imArr[off + 10] = r;
+              touched = true;
+            }
+          }
+          // Expanding billboarded pulse ring
+          if (anim.ring) {
+            const n = this._nodesById.get(id);
+            if (n && Number.isFinite(n.x)) anim.ring.position.set(n.x, n.y, n.z);
+            const baseR = (b && b.idxById.has(id)) ? b.radii[b.idxById.get(id)] : 8;
+            const s = baseR * (1.2 + p * 6.5);
+            anim.ring.scale.set(s, s, s);
+            if (cam) anim.ring.quaternion.copy(cam.quaternion);
+            if (anim.ring.material) anim.ring.material.opacity = Math.max(0, (1 - p) * 0.85);
+          }
+          if (p >= 1) {
+            if (b && b.idxById.has(id)) {
+              const idx = b.idxById.get(id);
+              const r = b.visMask[idx] ? b.radii[idx] : 0;
+              const off = idx * 16;
+              b.imArr[off] = r; b.imArr[off + 5] = r; b.imArr[off + 10] = r;
+              touched = true;
+            }
+            if (anim.ring) {
+              try { if (scene) scene.remove(anim.ring); } catch {}
+              try { anim.ring.geometry.dispose(); anim.ring.material.dispose(); } catch {}
+            }
+            this._nodeAnims.delete(id);
+          }
+        }
+        if (touched && b && b.imAttr) b.imAttr.needsUpdate = true;
+        if (this._nodeAnims.size) {
+          this.resume();
+          this._animRaf = requestAnimationFrame(tick);
+        } else {
+          this._idleSoon(900);
+        }
+      };
+      this._animRaf = requestAnimationFrame(tick);
+    }
+
+    _clearAnims() {
+      if (this._animRaf) { cancelAnimationFrame(this._animRaf); this._animRaf = null; }
+      const scene = this.kg && typeof this.kg.scene === 'function' ? this.kg.scene() : null;
+      for (const anim of this._nodeAnims.values()) {
+        if (anim.ring) {
+          try { if (scene) scene.remove(anim.ring); } catch {}
+          try { anim.ring.geometry.dispose(); anim.ring.material.dispose(); } catch {}
+        }
+      }
+      this._nodeAnims.clear();
     }
 
     // Clear everything tied to the previous graph (selection -> different store).
@@ -488,6 +649,7 @@
       this._fittedKey = null;
       this.focusedIds = null; this.selectedId = null; this.allowedIds = null;
       this._lastClickId = null;
+      this._clearAnims();
       this._teardownBatch();
       this._hideTooltip();
       this._hoverDetail.clear();
@@ -596,10 +758,11 @@
           n.z = sv.positions[n.id][2];
         }
         if (n.x === undefined && nodesIn.length >= LARGE_NODES) {
-          // Deterministic spherical placeholder until /api/layout lands.
+          // Organic multi-shell spherical constellation until /api/layout lands (never a cube).
           const phi = Math.acos(1 - (2 * (idx + 0.5)) / total);
           const theta = Math.PI * (1 + Math.sqrt(5)) * idx;
-          const r = 180;
+          const shell = n.type === 'project' ? 0.55 : (0.38 + 0.62 * Math.cbrt(((idx * 2654435761) >>> 0) / 4294967296));
+          const r = Math.max(140, 62 * Math.cbrt(total)) * shell;
           n.x = r * Math.sin(phi) * Math.cos(theta);
           n.y = r * Math.sin(phi) * Math.sin(theta);
           n.z = r * Math.cos(phi);
@@ -655,7 +818,7 @@
       for (let i = 0; i < N; i++) idxById.set(nodes[i].id, i);
 
       // Nodes: single InstancedMesh with per-instance color and radius scaling
-      const sphereGeo = new THREE.SphereGeometry(1, 6, 4);
+      const sphereGeo = new THREE.SphereGeometry(1, N > 2500 ? 6 : 12, N > 2500 ? 4 : 8);
       const nodeMat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.85 });
       const nodeMesh = new THREE.Mesh(sphereGeo, nodeMat);
       nodeMesh.isInstancedMesh = true;
@@ -962,7 +1125,7 @@
     // Tune the renderer once per graph size class: sphere detail,
     // ambient rotation and pixel ratio. Avoids paying full detail on 10k nodes.
     _tune(count) {
-      const big = count >= LARGE_NODES;
+      const big = count >= 2500;
       if (big === this._big) return;
       this._big = big;
       try { this.kg.nodeResolution(big ? 3 : 8); } catch {}

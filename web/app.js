@@ -33,6 +33,18 @@
   let libGroupsCache = null; // { rev, groups, noteCount }
   let selectedNodeId = null;
   let forceGraph = null;
+  let graph3d = null;
+  let graph2d = null;
+  let viewMode = '3d'; // '3d' | '2d'
+  let camMode = 'center'; // 'center' | 'overview'
+  try {
+    const savedView = localStorage.getItem('memhub-view-mode');
+    if (savedView === '2d' || savedView === '3d') viewMode = savedView;
+    const savedCam = localStorage.getItem('memhub-cam-mode');
+    if (savedCam === 'center' || savedCam === 'overview') camMode = savedCam;
+  } catch {}
+  let knownNodeIds = null;
+  let knownEdgeIds = null;
   let sidebarPin = false;
   let recents = [];
   try { recents = JSON.parse(localStorage.getItem('memhub-recents') || '[]'); if (!Array.isArray(recents)) recents = []; } catch { recents = []; }
@@ -182,6 +194,8 @@
     $('search-results').classList.add('hidden');
     $('graph-empty').classList.add('hidden');
     graphData = { nodes: [], edges: [] };
+    knownNodeIds = null;
+    knownEdgeIds = null;
     nodeById = new Map();
     libGroupsCache = null;
     if (forceGraph) { forceGraph.setGraph(selectedGraph); forceGraph.reset(); }
@@ -232,12 +246,30 @@
     }
     if (data.unchanged) return;
     if (reqGraph !== selectedGraph) return;
+    const nextNodes = data.nodes || [];
+    const nextEdges = data.edges || [];
+    const addedNodeIds = [];
+    const addedEdgeIds = [];
+    if (knownNodeIds !== null) {
+      for (const n of nextNodes) if (!knownNodeIds.has(n.id)) addedNodeIds.push(n.id);
+      for (const e of nextEdges) if (e.id && !knownEdgeIds.has(e.id)) addedEdgeIds.push(e.id);
+    }
+    knownNodeIds = new Set(nextNodes.map((n) => n.id));
+    knownEdgeIds = new Set(nextEdges.map((e) => e.id).filter(Boolean));
+
     graphRev = data.rev;
     graphData = data;
-    nodeById = new Map((graphData.nodes || []).map((n) => [n.id, n]));
+    nodeById = new Map(nextNodes.map((n) => [n.id, n]));
     libGroupsCache = null;
-    $('graph-empty').classList.toggle('hidden', graphData.nodes.length > 0);
+    $('graph-empty').classList.toggle('hidden', nextNodes.length > 0);
     forceGraph.setData(graphData);
+    updateLiveHud(nextNodes.length, nextEdges.length, addedNodeIds.length);
+    if (addedNodeIds.length || addedEdgeIds.length) {
+      forceGraph.notifyAdded(addedNodeIds, addedEdgeIds);
+      if (addedNodeIds.length) {
+        toast('+' + addedNodeIds.length + ' node' + (addedNodeIds.length === 1 ? '' : 's') + ' added to graph');
+      }
+    }
     renderProjectFilter();
     applyGraphFilter();
     renderLibrary();
@@ -793,16 +825,78 @@
     openModal(`<h2>Activity log</h2><div class="log-list">${rows}</div>`);
   }
 
+  function updateLiveHud(nCount, eCount, addedCount) {
+    const el = $('live-status');
+    if (!el) return;
+    el.textContent = nCount + ' nodes · ' + eCount + ' links';
+    if (addedCount > 0) {
+      el.classList.add('pulse');
+      clearTimeout(el._pt);
+      el._pt = setTimeout(() => el.classList.remove('pulse'), 1800);
+    }
+  }
+
+  function applyViewMode(mode) {
+    viewMode = mode === '2d' ? '2d' : '3d';
+    try { localStorage.setItem('memhub-view-mode', viewMode); } catch {}
+    const is2d = viewMode === '2d';
+    const el3d = $('graph-3d'), el2d = $('graph-2d'), camGroup = $('cam-mode-group');
+    if (el3d) el3d.classList.toggle('hidden', is2d);
+    if (el2d) el2d.classList.toggle('hidden', !is2d);
+    if (camGroup) camGroup.classList.toggle('hidden', is2d);
+    const b3 = $('view-3d-btn'), b2 = $('view-2d-btn');
+    if (b3) b3.classList.toggle('active', !is2d);
+    if (b2) b2.classList.toggle('active', is2d);
+    if (graph3d && graph3d.setActive) graph3d.setActive(!is2d);
+    if (graph2d && graph2d.setActive) graph2d.setActive(is2d);
+  }
+
+  function applyCamMode(mode) {
+    camMode = mode === 'overview' ? 'overview' : 'center';
+    try { localStorage.setItem('memhub-cam-mode', camMode); } catch {}
+    const bc = $('cam-center-btn'), bo = $('cam-overview-btn');
+    if (bc) bc.classList.toggle('active', camMode === 'center');
+    if (bo) bo.classList.toggle('active', camMode === 'overview');
+    if (graph3d && graph3d.setCameraMode) graph3d.setCameraMode(camMode);
+  }
+
   /* ---------- init ---------- */
   function init() {
-    forceGraph = new window.ForceGraph($('graph-3d'), {
+    const handlers = {
       onSelect: (node) => selectNode(node ? node.id : null),
       onFocus: async (node) => {
         const r = await api(`/api/query/${encodeURIComponent(node.id)}?hops=2`);
         forceGraph.focusNeighborhood(r.subgraph, node.id);
         selectNode(node.id);
       },
-    });
+    };
+    graph3d = new window.ForceGraph($('graph-3d'), handlers);
+    if (graph3d.setCameraMode) graph3d._cameraMode = camMode;
+    graph2d = window.Graph2D ? new window.Graph2D($('graph-2d'), handlers) : null;
+    const views = () => (graph2d ? [graph3d, graph2d] : [graph3d]);
+    forceGraph = {
+      setGraph: (k) => views().forEach((v) => v.setGraph(k)),
+      setData: (d) => views().forEach((v) => v.setData(d)),
+      setServerLayout: (l) => views().forEach((v) => v.setServerLayout(l)),
+      setFilter: (t, a) => views().forEach((v) => v.setFilter(t, a)),
+      select: (id) => views().forEach((v) => v.select(id)),
+      focusNeighborhood: (sg, cid) => views().forEach((v) => v.focusNeighborhood(sg, cid)),
+      reset: () => views().forEach((v) => v.reset()),
+      resume: () => { const cur = viewMode === '2d' && graph2d ? graph2d : graph3d; if (cur) cur.resume(); },
+      notifyAdded: (nIds, eIds) => views().forEach((v) => { if (v.notifyAdded) v.notifyAdded(nIds, eIds); }),
+      recenter: () => { const cur = viewMode === '2d' && graph2d ? graph2d : graph3d; if (cur && cur.recenter) cur.recenter(); },
+    };
+
+    const b3 = $('view-3d-btn'), b2 = $('view-2d-btn');
+    if (b3) b3.addEventListener('click', () => applyViewMode('3d'));
+    if (b2) b2.addEventListener('click', () => applyViewMode('2d'));
+    const bc = $('cam-center-btn'), bo = $('cam-overview-btn'), br = $('recenter-btn');
+    if (bc) bc.addEventListener('click', () => applyCamMode('center'));
+    if (bo) bo.addEventListener('click', () => applyCamMode('overview'));
+    if (br) br.addEventListener('click', () => forceGraph.recenter());
+    applyViewMode(viewMode);
+    if (bc) bc.classList.toggle('active', camMode === 'center');
+    if (bo) bo.classList.toggle('active', camMode === 'overview');
 
     $('type-filters').innerHTML = TYPES.map((t) =>
       `<label><input type="checkbox" value="${t}" checked /><span style="color:${TYPE_COLORS[t]}">${t}</span></label>`).join('');
@@ -866,6 +960,10 @@
         e.preventDefault();
         $('search-input').focus();
       }
+      if (!(ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName)) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === 'v' || e.key === 'V') applyViewMode(viewMode === '3d' ? '2d' : '3d');
+        else if (e.key === 'c' || e.key === 'C') forceGraph.recenter();
+      }
     });
 
     // Graph list loads first: every later /api call carries ?graph=<selected>.
@@ -916,7 +1014,7 @@
         if (selectedNodeId !== id) return;
         renderSidebar(detail);
       } catch {}
-    }, 5000);
+    }, 2500);
   }
 
   async function pollHealth() {
@@ -963,9 +1061,13 @@
       const mine = (t.sessions && t.sessions[key]) || { calls: 0, used: 0, saved: 0 };
       const all = (t.all && typeof t.all === 'object' && t.all.calls != null) ? t.all : { calls: 0, used: 0, saved: 0 };
       const sessions = Object.keys((t && t.sessions) || {}).length - (mine.calls ? 1 : 0);
-      const pct = (mine.saved + mine.used) > 0 ? Math.round((mine.saved / (mine.saved + mine.used)) * 100) : 0;
+      const src = mine.calls > 0 ? mine : all;
+      const total = src.saved + src.used;
+      const pct = total > 0 ? Math.round((src.saved / total) * 100) : 0;
       $('token-bar-fill').style.width = pct + '%';
-      const label = fmtTok(mine.saved) + '/' + fmtTok(mine.used + mine.saved) + ' tok saved';
+      const label = total > 0
+        ? fmtTok(src.saved) + ' tok saved (' + pct + '%)'
+        : '0 tok saved';
       $('token-bar-label').textContent = label;
       const tips = Object.entries(t.sessions || {})
         .sort((a, b) => b[1].saved - a[1].saved)

@@ -87,6 +87,12 @@ function search(q, limit) {
       else if (ll.includes(w)) score += 60;
     }
     if (ll === ql) score += 1000;
+    const idl = String(node.id || '').toLowerCase();
+    if (idl && idl !== ll) {
+      for (const w of words) {
+        if (w.length > 2 && idl.includes(w) && !ll.includes(w)) score += 15;
+      }
+    }
     const metaText = node.meta && typeof node.meta === 'object' ? JSON.stringify(node.meta).toLowerCase() : '';
     if (metaText) {
       for (const w of words) {
@@ -280,9 +286,17 @@ function fullNodeBlock(s, nid, node) {
 // the number equals what actually ships. (The old skip-if-seen logic ran
 // after dedupeLabels had already registered every label, silently charging
 // zero for all neighbor labels and corrupting the savings ledger.)
+function headerCost(block) {
+  const n = block && block.node;
+  if (!n) return 16;
+  let chars = 36 + String(n.id || '').length + String(n.type || '').length + String(n.label || '').length;
+  if (n.meta && Object.keys(n.meta).length) chars += JSON.stringify(n.meta).length + 8;
+  return Math.ceil(chars / CHAR_TOKEN);
+}
+
 function blockCost(block) {
-  let t = 16;
-  for (const n of block.notes) t += estTokens(n) + 4; // compact string row
+  let t = headerCost(block);
+  for (const n of block.notes) t += estTokens(n) + 2; // compact string row
   for (const nb of block.neighbors) t += estTokens(nb) + 2; // "label*w" string row
   return t;
 }
@@ -290,17 +304,18 @@ function blockCost(block) {
 // Greedily shrink a block to a token ceiling. Returns false when nothing fits.
 // Costs must mirror blockCost exactly (compact string rows).
 function notesCost(block) {
-  return 16 + block.notes.reduce((a, n) => a + estTokens(n) + 4, 0);
+  return headerCost(block) + block.notes.reduce((a, n) => a + estTokens(n) + 2, 0);
 }
 
 function fitBlock(block, maxTokens, stats) {
-  if (maxTokens < 48) return false; // 16 header + a couple of neighbor rows
+  const hCost = headerCost(block);
+  if (maxTokens < hCost + 8) return false; // header + at least a couple of neighbor rows
   while (block.notes.length > 1 && notesCost(block) > maxTokens) {
     block.notes.pop();
     stats.notesDropped++;
   }
   if (block.notes.length === 1 && notesCost(block) > maxTokens) {
-    const sl = sliceForBudget(block.notes[0].replace(/ \.\.\.\(\+\d+ chars\)$/, ''), Math.max(0, (maxTokens - 40) * CHAR_TOKEN));
+    const sl = sliceForBudget(block.notes[0].replace(/ \.\.\.\(\+\d+ chars\)$/, ''), Math.max(0, (maxTokens - hCost - 24) * CHAR_TOKEN));
     if (!sl.text || !sl.text.trim()) { block.notes.pop(); stats.notesDropped++; }
     else block.notes[0] = sl.text;
   }
@@ -311,7 +326,7 @@ function fitBlock(block, maxTokens, stats) {
   let spent = notesCost(block);
   const keep = [];
   for (const nb of block.neighbors) {
-    const c = estTokens(nb) + 5;
+    const c = estTokens(nb) + 2;
     if (spent + c <= maxTokens) { keep.push(nb); spent += c; }
   }
   block.neighbors = keep;
@@ -479,7 +494,7 @@ function recallContext(hits, opts) {
 function headerOnlyFit(block, remaining) {
   block.notes = [];
   const keep = [];
-  let spent = 16;
+  let spent = headerCost(block);
   for (const nb of block.neighbors) {
     const c = estTokens(nb) + 2;
     if (spent + c <= remaining) { keep.push(nb); spent += c; }
