@@ -12,7 +12,7 @@
   // Above this node count the server layout is authoritative and we render via
   // a single InstancedMesh + LineSegments (2 WebGL draw calls instead of 40k+)
   // with zero d3 simulation ticks in the browser.
-  const LARGE_NODES = 1500;
+  const LARGE_NODES = 1; // Always use 2-draw-call GPU InstancedMesh + LineSegments when THREE is loaded
   const NODE_REL_SIZE = 4.4;
   const COORDS = ['x', 'y', 'z', 'vx', 'vy', 'vz'];
   // graphify-derived star-map palette: saturated type colours on deep navy
@@ -175,61 +175,6 @@
     return groups;
   }
 
-  function isVisible(n, typeSet, allowed, focus) {
-    return !!n && (!typeSet || typeSet.has(n.type)) && (!allowed || allowed.has(n.id)) && (!focus || focus.has(n.id));
-  }
-
-  // Centre and spread of the nodes that have coordinates. The radius is the
-  // 97th percentile distance: a few far outliers would shrink the rest to a dot.
-  function frameOf(nodes) {
-    const pts = (nodes || []).filter((n) => Number.isFinite(n.x) && Number.isFinite(n.y) && Number.isFinite(n.z));
-    if (!pts.length) return null;
-    let sx = 0, sy = 0, sz = 0;
-    for (const n of pts) { sx += n.x; sy += n.y; sz += n.z; }
-    const cx = sx / pts.length, cy = sy / pts.length, cz = sz / pts.length;
-    const dists = Float64Array.from(pts, (n) => Math.hypot(n.x - cx, n.y - cy, n.z - cz)).sort();
-    const radius = dists[Math.floor(dists.length * 0.97)] || dists[dists.length - 1];
-    return { cx, cy, cz, radius };
-  }
-
-  // Camera pose for a frame. 'overview' backs off until the cloud fits the
-  // view; 'center' sits on the centroid so orbiting looks outward at the graph.
-  function cameraFor(f, mode, fovDeg, aspect) {
-    const lookAt = { x: f.cx, y: f.cy, z: f.cz };
-    if (mode === 'center') return { pos: { x: f.cx, y: f.cy, z: f.cz + Math.max(1, f.radius * 0.02) }, lookAt };
-    const fov = (fovDeg || 50) * Math.PI / 180;
-    const fitH = f.radius / Math.sin(fov / 2);
-    const fitW = f.radius / Math.sin(Math.atan(Math.tan(fov / 2) * (aspect || 1)));
-    return { pos: { x: f.cx, y: f.cy, z: f.cz + Math.max(fitH, fitW) * 1.05 }, lookAt };
-  }
-
-  // 2D map transform: screen = (x * scale + tx, -y * scale + ty), y up like 3D.
-  function fitView(nodes, w, h, pad) {
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (const n of nodes || []) {
-      if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
-      if (n.x < x0) x0 = n.x; if (n.x > x1) x1 = n.x;
-      if (n.y < y0) y0 = n.y; if (n.y > y1) y1 = n.y;
-    }
-    if (x0 === Infinity) return { scale: 1, tx: w / 2, ty: h / 2 };
-    const p = pad == null ? 32 : pad;
-    const scale = Math.min(Math.max(1, w - 2 * p) / Math.max(1, x1 - x0), Math.max(1, h - 2 * p) / Math.max(1, y1 - y0));
-    return { scale, tx: w / 2 - ((x0 + x1) / 2) * scale, ty: h / 2 + ((y0 + y1) / 2) * scale };
-  }
-
-  const flatRadius = (n) => (n._proj ? 6 : 2 + Math.min(4, Math.sqrt(n._deg || 0) * 0.7));
-
-  // Nearest node to a screen point, within its radius plus a few pixels.
-  function pickFlat(nodes, view, sx, sy) {
-    let best = null, bestD = Infinity;
-    for (const n of nodes || []) {
-      if (!Number.isFinite(n.x) || !Number.isFinite(n.y)) continue;
-      const d = Math.hypot(n.x * view.scale + view.tx - sx, -n.y * view.scale + view.ty - sy);
-      if (d <= flatRadius(n) + 4 && d < bestD) { best = n; bestD = d; }
-    }
-    return best;
-  }
-
   class ForceGraph {
     constructor(container, handlers) {
       this.handlers = handlers || {};
@@ -257,7 +202,10 @@
       this._hoverDetailId = null;
       this._hoverDetail = new Map(); // node id -> /api/node detail (hover dwell cache)
       this._fittedKey = null;        // graph key whose layout the camera already framed
-      this.cameraMode = 'overview';  // 'overview' | 'center'
+      this._cameraMode = 'center';   // 'center' (inside-out) | 'overview' (orbit outside)
+      this._active = true;
+      this._nodeAnims = new Map();   // id -> { start, dur, ring }
+      this._animRaf = null;
 
       this.kg = new root.ForceGraph3D(container);
       // transparent canvas: the nebula/starfield depth lives in CSS behind it
@@ -279,14 +227,8 @@
         .onNodeClick((node) => { if (!this._batched) this._handleNodeClick(node); })
         .onNodeHover((node) => { if (!this._batched) this._onHoverNode(node); })
         .onBackgroundClick(() => { if (!this._batched) this._handleBgClick(); })
-        .onEngineTick(() => this._changed())
         .onEngineStop(() => {
           this._engineIdle = true;
-          // small live graphs get no auto-fit; still honour 'center' once per graph
-          if (this.cameraMode === 'center' && this._fittedKey !== this._graphKey && this.recenter()) {
-            this._fittedKey = this._graphKey;
-          }
-          this._changed();
           if (this._pending && this._seek(this._pending)) this._pending = null;
           this._idleSoon(600);
         });
@@ -299,7 +241,7 @@
         this._ctl = ctl;
         if (ctl && typeof ctl.addEventListener === 'function') {
           ctl.autoRotate = true;
-          ctl.autoRotateSpeed = 0.35;
+          ctl.autoRotateSpeed = 0.22;
           ctl.addEventListener('start', () => { ctl.autoRotate = false; });
         }
       } catch {}
@@ -497,58 +439,200 @@
         }
         this._fitOnce();
         this._wake(600);
-        this._changed();
       }
     }
 
-    // Frame the whole layout once per graph. The spherical seed is much wider
-    // than the old cube, so the default camera distance leaves most of it off
-    // screen. Batched mode keeps nodes outside three's graphData, so zoomToFit
-    // cannot see them; compute the bounds here instead.
+    // Frame the layout once per graph: 'center' places the viewer inside the
+    // middle of the constellation looking outward (never boxed into a cube);
+    // 'overview' orbits from outside to frame the full 97th-percentile cloud.
+    _computeBounds() {
+      const nodes = this._batch ? this._batch.nodes : [...this._nodesById.values()];
+      if (!nodes || !nodes.length) return null;
+      let sx = 0, sy = 0, sz = 0, count = 0;
+      for (const n of nodes) {
+        if (!Number.isFinite(n.x)) continue;
+        sx += n.x || 0; sy += n.y || 0; sz += n.z || 0; count++;
+      }
+      if (!count) return null;
+      const cx = sx / count, cy = sy / count, cz = sz / count;
+      const dists = new Float64Array(count);
+      let k = 0;
+      for (const n of nodes) {
+        if (!Number.isFinite(n.x)) continue;
+        const dx = (n.x || 0) - cx, dy = (n.y || 0) - cy, dz = (n.z || 0) - cz;
+        dists[k++] = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      }
+      dists.sort();
+      const radius = dists[Math.floor(dists.length * 0.96)] || dists[dists.length - 1] || 180;
+      return { cx, cy, cz, radius: Math.max(80, radius) };
+    }
+
+    _applyCameraMode(animate) {
+      const b = this._computeBounds();
+      if (!b) return;
+      const { cx, cy, cz, radius } = b;
+      const dur = animate ? 750 : 0;
+      const cam = this.kg.camera();
+      if (this._cameraMode === 'center') {
+        // Inside-out viewpoint from the center of the graph looking outward
+        if (cam) { cam.fov = 72; cam.near = 0.5; cam.far = Math.max(20000, radius * 20); cam.updateProjectionMatrix(); }
+        if (this._ctl) { this._ctl.minDistance = 2; this._ctl.maxDistance = radius * 6; }
+        const offset = Math.max(10, Math.min(28, radius * 0.06));
+        try {
+          this.kg.cameraPosition(
+            { x: cx, y: cy + offset * 0.25, z: cz + offset },
+            { x: cx, y: cy, z: cz - radius * 0.28 },
+            dur
+          );
+          this._wake(dur + 1100);
+        } catch {}
+      } else {
+        if (cam) { cam.fov = 52; cam.near = 1; cam.far = Math.max(20000, radius * 20); cam.updateProjectionMatrix(); }
+        if (this._ctl) { this._ctl.minDistance = 10; this._ctl.maxDistance = radius * 8; }
+        const fov = ((cam && cam.fov) || 52) * Math.PI / 180;
+        const aspect = (cam && cam.aspect) || (this._container.clientWidth || window.innerWidth) / Math.max(1, this._container.clientHeight || window.innerHeight);
+        const fitH = radius / Math.sin(fov / 2);
+        const fitW = radius / Math.sin(Math.atan(Math.tan(fov / 2) * aspect));
+        const dist = Math.max(fitH, fitW) * 1.08;
+        try {
+          this.kg.cameraPosition({ x: cx, y: cy + radius * 0.14, z: cz + dist }, { x: cx, y: cy, z: cz }, dur);
+          this._wake(dur + 1100);
+        } catch {}
+      }
+    }
+
     _fitOnce() {
       if (this._fittedKey === this._graphKey) return;
-      if (!this._sv || !this._sv.positions) return; // frame the real layout, not the placeholder
-      if (!this._batch || !this._batch.nodes.length) return;
-      if (this.recenter()) this._fittedKey = this._graphKey;
+      const nodes = this._batch ? this._batch.nodes : [...this._nodesById.values()];
+      if (!nodes || !nodes.length) return;
+      this._fittedKey = this._graphKey;
+      this._applyCameraMode(true);
     }
 
-    setCameraMode(mode, move) {
-      this.cameraMode = mode === 'center' ? 'center' : 'overview';
-      if (move) this.recenter();
+    setCameraMode(mode) {
+      this._cameraMode = mode === 'overview' ? 'overview' : 'center';
+      this._applyCameraMode(true);
     }
 
-    // Point the camera at the visible graph in the current mode.
-    recenter(ms) {
-      const f = frameOf(this._visibleNodes());
-      if (!f || !Number.isFinite(f.radius) || f.radius <= 0) return false;
-      try {
-        const cam = this.kg.camera();
-        const aspect = (cam && cam.aspect) || root.innerWidth / Math.max(1, root.innerHeight);
-        const p = cameraFor(f, this.cameraMode, cam && cam.fov, aspect);
-        this.kg.cameraPosition(p.pos, p.lookAt, ms == null ? 700 : ms);
-        this._wake(1800); // keep the loop alive until the camera tween ends
-      } catch { return false; }
-      return true;
+    recenter() {
+      this._applyCameraMode(true);
     }
 
-    _visibleNodes() {
-      const typeSet = this.visibleTypes ? new Set(this.visibleTypes) : null;
-      const out = [];
-      for (const n of this._nodesById.values()) if (isVisible(n, typeSet, this.allowedIds, this.focusedIds)) out.push(n);
-      return out;
+    setActive(active) {
+      this._active = !!active;
+      if (this._active) {
+        this._resize();
+        this.resume();
+        if (this._engineIdle) this._idleSoon(1200);
+      } else {
+        this._hideTooltip();
+        this._pauseNow();
+      }
     }
 
-    // Visible nodes and links for the 2D map (same objects the 3D view uses).
-    snapshot() {
-      const nodes = this._visibleNodes();
-      const ids = new Set(nodes.map((n) => n.id));
-      const links = ((this._cache && this._cache.links) || [])
-        .filter((l) => ids.has(idOf(l.source)) && ids.has(idOf(l.target)));
-      return { nodes, links, byId: this._nodesById, selectedId: this.selectedId };
+    // Animate newly added nodes with elastic pop-in + expanding 3D pulse ring
+    notifyAdded(addedNodeIds) {
+      if (!addedNodeIds || !addedNodeIds.length) return;
+      const THREE = getThree();
+      const scene = this.kg && typeof this.kg.scene === 'function' ? this.kg.scene() : null;
+      const t = nowMs();
+      for (const id of addedNodeIds) {
+        const n = this._nodesById.get(id);
+        let ring = null;
+        if (THREE && scene && n && Number.isFinite(n.x)) {
+          try {
+            const geo = new THREE.RingGeometry(0.82, 1.0, 28);
+            const mat = new THREE.MeshBasicMaterial({
+              color: new THREE.Color(n._color || '#38bdf8'),
+              side: THREE.DoubleSide,
+              transparent: true,
+              opacity: 0.9,
+              depthWrite: false,
+            });
+            ring = new THREE.Mesh(geo, mat);
+            ring.position.set(n.x || 0, n.y || 0, n.z || 0);
+            scene.add(ring);
+          } catch { ring = null; }
+        }
+        this._nodeAnims.set(id, { start: t, dur: 1750, ring });
+      }
+      if (this._active) {
+        this.resume();
+        this._startAnimLoop();
+      }
     }
 
-    _changed() {
-      if (this.handlers.onChange) this.handlers.onChange();
+    _startAnimLoop() {
+      if (this._animRaf) return;
+      const tick = () => {
+        this._animRaf = null;
+        if (!this._nodeAnims.size || !this._active) return;
+        const now = nowMs();
+        const b = this._batch;
+        const cam = this.kg && typeof this.kg.camera === 'function' ? this.kg.camera() : null;
+        const scene = this.kg && typeof this.kg.scene === 'function' ? this.kg.scene() : null;
+        let touched = false;
+
+        for (const [id, anim] of this._nodeAnims) {
+          const p = Math.min(1, (now - anim.start) / anim.dur);
+          // Elastic pop-in scale for batched node instance
+          if (b && b.idxById.has(id)) {
+            const idx = b.idxById.get(id);
+            if (b.visMask[idx]) {
+              const ep = Math.min(1, p * 1.45);
+              const elastic = ep >= 1 ? 1 : (Math.pow(2, -10 * ep) * Math.sin((ep * 10 - 0.75) * ((2 * Math.PI) / 3)) + 1);
+              const r = Math.max(0.1, b.radii[idx] * elastic);
+              const off = idx * 16;
+              b.imArr[off] = r; b.imArr[off + 5] = r; b.imArr[off + 10] = r;
+              touched = true;
+            }
+          }
+          // Expanding billboarded pulse ring
+          if (anim.ring) {
+            const n = this._nodesById.get(id);
+            if (n && Number.isFinite(n.x)) anim.ring.position.set(n.x, n.y, n.z);
+            const baseR = (b && b.idxById.has(id)) ? b.radii[b.idxById.get(id)] : 8;
+            const s = baseR * (1.2 + p * 6.5);
+            anim.ring.scale.set(s, s, s);
+            if (cam) anim.ring.quaternion.copy(cam.quaternion);
+            if (anim.ring.material) anim.ring.material.opacity = Math.max(0, (1 - p) * 0.85);
+          }
+          if (p >= 1) {
+            if (b && b.idxById.has(id)) {
+              const idx = b.idxById.get(id);
+              const r = b.visMask[idx] ? b.radii[idx] : 0;
+              const off = idx * 16;
+              b.imArr[off] = r; b.imArr[off + 5] = r; b.imArr[off + 10] = r;
+              touched = true;
+            }
+            if (anim.ring) {
+              try { if (scene) scene.remove(anim.ring); } catch {}
+              try { anim.ring.geometry.dispose(); anim.ring.material.dispose(); } catch {}
+            }
+            this._nodeAnims.delete(id);
+          }
+        }
+        if (touched && b && b.imAttr) b.imAttr.needsUpdate = true;
+        if (this._nodeAnims.size) {
+          this.resume();
+          this._animRaf = requestAnimationFrame(tick);
+        } else {
+          this._idleSoon(900);
+        }
+      };
+      this._animRaf = requestAnimationFrame(tick);
+    }
+
+    _clearAnims() {
+      if (this._animRaf) { cancelAnimationFrame(this._animRaf); this._animRaf = null; }
+      const scene = this.kg && typeof this.kg.scene === 'function' ? this.kg.scene() : null;
+      for (const anim of this._nodeAnims.values()) {
+        if (anim.ring) {
+          try { if (scene) scene.remove(anim.ring); } catch {}
+          try { anim.ring.geometry.dispose(); anim.ring.material.dispose(); } catch {}
+        }
+      }
+      this._nodeAnims.clear();
     }
 
     // Clear everything tied to the previous graph (selection -> different store).
@@ -565,18 +649,17 @@
       this._fittedKey = null;
       this.focusedIds = null; this.selectedId = null; this.allowedIds = null;
       this._lastClickId = null;
+      this._clearAnims();
       this._teardownBatch();
       this._hideTooltip();
       this._hoverDetail.clear();
       try { this.kg.graphData({ nodes: [], links: [] }); this._kgCleared = true; } catch {}
       this._engineIdle = true;
       this.resume();
-      this._changed();
     }
 
     select(id) {
       this.selectedId = id || null;
-      this._changed();
       if (!id) return;
       this._wake(1500);
       if (this._seek(id)) { this._pending = null; return; }
@@ -675,10 +758,11 @@
           n.z = sv.positions[n.id][2];
         }
         if (n.x === undefined && nodesIn.length >= LARGE_NODES) {
-          // Deterministic spherical placeholder until /api/layout lands.
+          // Organic multi-shell spherical constellation until /api/layout lands (never a cube).
           const phi = Math.acos(1 - (2 * (idx + 0.5)) / total);
           const theta = Math.PI * (1 + Math.sqrt(5)) * idx;
-          const r = 180;
+          const shell = n.type === 'project' ? 0.55 : (0.38 + 0.62 * Math.cbrt(((idx * 2654435761) >>> 0) / 4294967296));
+          const r = Math.max(140, 62 * Math.cbrt(total)) * shell;
           n.x = r * Math.sin(phi) * Math.cos(theta);
           n.y = r * Math.sin(phi) * Math.sin(theta);
           n.z = r * Math.cos(phi);
@@ -699,7 +783,6 @@
         this._engineIdle = true;
         this._idleSoon(500);
         recordPerf('render', nowMs() - t0, { nodes: nodes.length, batched: true, static: true, sinceKey: Math.round(nowMs() - tKey) });
-        this._changed();
         return;
       }
 
@@ -716,7 +799,6 @@
       this._engineIdle = staticMode; // live simulations set this on engine stop
       if (staticMode) this._idleSoon(500);
       recordPerf('render', nowMs() - t0, { nodes: nodes.length, batched: false, static: staticMode, sinceKey: Math.round(nowMs() - tKey) });
-      this._changed();
     }
 
     // ---- Batched GPU rendering (1 InstancedMesh + 1 LineSegments = 2 draw calls) ----
@@ -736,7 +818,7 @@
       for (let i = 0; i < N; i++) idxById.set(nodes[i].id, i);
 
       // Nodes: single InstancedMesh with per-instance color and radius scaling
-      const sphereGeo = new THREE.SphereGeometry(1, 6, 4);
+      const sphereGeo = new THREE.SphereGeometry(1, N > 2500 ? 6 : 12, N > 2500 ? 4 : 8);
       const nodeMat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.85 });
       const nodeMesh = new THREE.Mesh(sphereGeo, nodeMat);
       nodeMesh.isInstancedMesh = true;
@@ -889,7 +971,7 @@
       const { nodes, radii, imArr, imAttr, visMask } = b;
       for (let i = 0; i < nodes.length; i++) {
         const n = nodes[i];
-        const vis = isVisible(n, typeSet, allowed, focus);
+        const vis = (!typeSet || typeSet.has(n.type)) && (!allowed || allowed.has(n.id)) && (!focus || focus.has(n.id));
         visMask[i] = vis ? 1 : 0;
         const r = vis ? radii[i] : 0;
         const off = i * 16;
@@ -1043,7 +1125,7 @@
     // Tune the renderer once per graph size class: sphere detail,
     // ambient rotation and pixel ratio. Avoids paying full detail on 10k nodes.
     _tune(count) {
-      const big = count >= LARGE_NODES;
+      const big = count >= 2500;
       if (big === this._big) return;
       this._big = big;
       try { this.kg.nodeResolution(big ? 3 : 8); } catch {}
@@ -1055,14 +1137,20 @@
     }
 
     _applyVisibility() {
-      this._changed();
       if (this._batched && this._batch) {
         this._applyBatchVisibility();
         return;
       }
       const nodes = this._nodesById, types = this.visibleTypes, focus = this.focusedIds, allowed = this.allowedIds;
       const typeSet = types ? new Set(types) : null;
-      const visible = (id) => isVisible(nodes.get(id), typeSet, allowed, focus);
+      const visible = (id) => {
+        const n = nodes.get(id);
+        if (!n) return false;
+        if (typeSet && !typeSet.has(n.type)) return false;
+        if (allowed && !allowed.has(id)) return false;
+        if (focus && !focus.has(id)) return false;
+        return true;
+      };
       this.kg.nodeVisibility((n) => visible(n.id));
       this.kg.linkVisibility((l) => visible(idOf(l.source)) && visible(idOf(l.target)));
     }
@@ -1087,113 +1175,6 @@
     }
   }
 
-  // Top-down 2D map of the same nodes, coloured by community. Clicks go
-  // through the 3D graph's handlers, so select / double-click focus match.
-  class FlatMap {
-    constructor(host, graph) {
-      this.host = host; this.graph = graph;
-      this.canvas = root.document.createElement('canvas');
-      this.canvas.style.display = 'block';
-      host.appendChild(this.canvas);
-      this.ctx = this.canvas.getContext('2d');
-      this.view = null;
-      this._userMoved = false; // keep auto-fitting (live layout still moving) until the user pans or zooms
-      this.active = false;
-      this._raf = 0; this._drag = null; this._nodes = [];
-      host.style.cursor = 'grab';
-      host.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0) return;
-        this._drag = { x: e.clientX, y: e.clientY, moved: false };
-        host.setPointerCapture && host.setPointerCapture(e.pointerId);
-      });
-      host.addEventListener('pointermove', (e) => {
-        const d = this._drag;
-        if (!d || !this.view) return;
-        const dx = e.clientX - d.x, dy = e.clientY - d.y;
-        if (!d.moved && Math.hypot(dx, dy) < 5) return;
-        d.moved = true; this._userMoved = true; host.style.cursor = 'grabbing';
-        this.view.tx += dx; this.view.ty += dy;
-        d.x = e.clientX; d.y = e.clientY;
-        this.draw();
-      });
-      host.addEventListener('pointerup', (e) => {
-        const d = this._drag;
-        this._drag = null; host.style.cursor = 'grab';
-        if (!d || d.moved || !this.view) return;
-        const r = host.getBoundingClientRect();
-        const n = pickFlat(this._nodes, this.view, e.clientX - r.left, e.clientY - r.top);
-        if (n) this.graph._handleNodeClick(n);
-        else this.graph._handleBgClick();
-      });
-      host.addEventListener('wheel', (e) => {
-        if (!this.view) return;
-        e.preventDefault();
-        const r = host.getBoundingClientRect();
-        const mx = e.clientX - r.left, my = e.clientY - r.top;
-        const k = Math.exp(-e.deltaY * 0.0015);
-        const v = this.view;
-        this._userMoved = true;
-        v.tx = mx - (mx - v.tx) * k; v.ty = my - (my - v.ty) * k; v.scale *= k;
-        this.draw();
-      }, { passive: false });
-      if (typeof root.ResizeObserver !== 'undefined') new root.ResizeObserver(() => this.draw()).observe(host);
-    }
-
-    show(on) {
-      this.active = !!on;
-      if (on) this.fit();
-    }
-
-    fit() { this._userMoved = false; this.draw(); }
-
-    draw() {
-      if (!this.active || this._raf) return;
-      this._raf = root.requestAnimationFrame(() => { this._raf = 0; this._paint(); });
-    }
-
-    _paint() {
-      const w = this.host.clientWidth || 1, h = this.host.clientHeight || 1;
-      const dpr = root.devicePixelRatio || 1;
-      const c = this.canvas, ctx = this.ctx;
-      if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
-        c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
-        c.style.width = w + 'px'; c.style.height = h + 'px';
-      }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
-      const snap = this.graph.snapshot();
-      const nodes = snap.nodes.filter((n) => Number.isFinite(n.x) && Number.isFinite(n.y));
-      this._nodes = nodes;
-      if (!nodes.length) return;
-      if (!this.view || !this._userMoved) this.view = fitView(nodes, w, h, 32);
-      const { scale, tx, ty } = this.view;
-      const X = (n) => n.x * scale + tx, Y = (n) => -n.y * scale + ty;
-      ctx.lineWidth = 0.6;
-      ctx.strokeStyle = 'rgba(170,184,204,0.18)';
-      ctx.beginPath();
-      for (const l of snap.links) {
-        const a = snap.byId.get(idOf(l.source)), b = snap.byId.get(idOf(l.target));
-        if (!a || !b || !Number.isFinite(a.x) || !Number.isFinite(b.x)) continue;
-        ctx.moveTo(X(a), Y(a)); ctx.lineTo(X(b), Y(b));
-      }
-      ctx.stroke();
-      for (const n of nodes) {
-        ctx.fillStyle = n._color || '#8b929d';
-        ctx.beginPath(); ctx.arc(X(n), Y(n), flatRadius(n), 0, Math.PI * 2); ctx.fill();
-      }
-      ctx.font = '11px system-ui, sans-serif';
-      ctx.fillStyle = 'rgba(226,232,240,0.85)';
-      for (const n of nodes) if (n._proj && n.label) ctx.fillText(String(n.label), X(n) + 9, Y(n) + 4);
-      const sel = snap.selectedId && snap.byId.get(snap.selectedId);
-      if (sel && Number.isFinite(sel.x) && Number.isFinite(sel.y)) {
-        ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
-        ctx.beginPath(); ctx.arc(X(sel), Y(sel), flatRadius(sel) + 4, 0, Math.PI * 2); ctx.stroke();
-      }
-    }
-  }
-
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { cosine, mutualKnn, communities, isVisible, frameOf, cameraFor, fitView, pickFlat };
-  }
-  if (typeof window !== 'undefined') { window.ForceGraph = ForceGraph; window.FlatMap = FlatMap; }
+  if (typeof module !== 'undefined' && module.exports) module.exports = { cosine, mutualKnn, communities };
+  if (typeof window !== 'undefined') window.ForceGraph = ForceGraph;
 })();
