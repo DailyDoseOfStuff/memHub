@@ -33,6 +33,7 @@
   let libGroupsCache = null; // { rev, groups, noteCount }
   let selectedNodeId = null;
   let forceGraph = null;
+  let flatMap = null; // 2D top-down map; same nodes as the 3D view
   let sidebarPin = false;
   let recents = [];
   try { recents = JSON.parse(localStorage.getItem('memhub-recents') || '[]'); if (!Array.isArray(recents)) recents = []; } catch { recents = []; }
@@ -185,6 +186,7 @@
     nodeById = new Map();
     libGroupsCache = null;
     if (forceGraph) { forceGraph.setGraph(selectedGraph); forceGraph.reset(); }
+    if (flatMap) flatMap.fit();
     renderLibrary();
     renderSidebar();
     if (location.hash) history.replaceState(null, '', location.pathname + location.search);
@@ -216,8 +218,15 @@
     // holding a rev would poll as {unchanged} forever (blank view, no retry).
     const reqGraph = selectedGraph;
     const canRev = graphRev != null && graphData.nodes.length > 0;
-    const res = await fetch(apiUrl('/api/graph' + (canRev ? '?rev=' + graphRev : '')));
+    let res;
+    try {
+      res = await fetch(apiUrl('/api/graph' + (canRev ? '?rev=' + graphRev : '')));
+    } catch (err) {
+      setLive(false);
+      throw err;
+    }
     if (!res.ok) {
+      setLive(false);
       if (!quiet) toast(`Error: HTTP ${res.status}`, true);
       throw new Error(`HTTP ${res.status}`);
     }
@@ -230,7 +239,7 @@
       graphRev = null; // truncated/garbled payload: force a full refetch next poll
       throw err;
     }
-    if (data.unchanged) return;
+    if (data.unchanged) { setLive(true, false); return; }
     if (reqGraph !== selectedGraph) return;
     graphRev = data.rev;
     graphData = data;
@@ -238,6 +247,7 @@
     libGroupsCache = null;
     $('graph-empty').classList.toggle('hidden', graphData.nodes.length > 0);
     forceGraph.setData(graphData);
+    setLive(true, true);
     renderProjectFilter();
     applyGraphFilter();
     renderLibrary();
@@ -245,6 +255,43 @@
       selectedNodeId = null;
       renderSidebar();
     }
+  }
+
+  let livePulse = null;
+  function setLive(ok, changed) {
+    const el = $('live-status');
+    if (!el) return;
+    el.textContent = ok ? `Live \u00B7 ${(graphData.nodes || []).length.toLocaleString()} nodes` : 'Offline';
+    if (!changed) return;
+    el.classList.add('pulse');
+    clearTimeout(livePulse);
+    livePulse = setTimeout(() => el.classList.remove('pulse'), 1200);
+  }
+
+  /* ---------- view HUD: 3D / 2D, camera viewpoint, re-center ---------- */
+  function setView(mode) {
+    const flat = mode === '2d';
+    localStorage.setItem('memhub-view', flat ? '2d' : '3d');
+    $('graph-2d').classList.toggle('hidden', !flat);
+    $('graph-3d').style.visibility = flat ? 'hidden' : '';
+    $('view-2d-btn').classList.toggle('active', flat);
+    $('view-3d-btn').classList.toggle('active', !flat);
+    $('cam-mode-group').classList.toggle('hidden', flat);
+    flatMap.show(flat);
+    if (!flat) forceGraph.resume();
+  }
+
+  function setCamMode(mode, move) {
+    const center = mode === 'center';
+    localStorage.setItem('memhub-cam', center ? 'center' : 'overview');
+    $('cam-center-btn').classList.toggle('active', center);
+    $('cam-overview-btn').classList.toggle('active', !center);
+    forceGraph.setCameraMode(center ? 'center' : 'overview', move);
+  }
+
+  function recenterView() {
+    if (flatMap && flatMap.active) flatMap.fit();
+    else if (forceGraph && !forceGraph.recenter()) toast('Nothing on screen to center on yet');
   }
 
   /* ---------- server layout (deterministic 3D seed + union graph) ---------- */
@@ -802,7 +849,17 @@
         forceGraph.focusNeighborhood(r.subgraph, node.id);
         selectNode(node.id);
       },
+      onChange: () => { if (flatMap) flatMap.draw(); },
     });
+    flatMap = new window.FlatMap($('graph-2d'), forceGraph);
+    setCamMode(localStorage.getItem('memhub-cam'), false);
+    setView(localStorage.getItem('memhub-view'));
+    $('live-status').textContent = 'Connecting\u2026';
+    $('view-3d-btn').addEventListener('click', () => setView('3d'));
+    $('view-2d-btn').addEventListener('click', () => setView('2d'));
+    $('cam-center-btn').addEventListener('click', () => setCamMode('center', true));
+    $('cam-overview-btn').addEventListener('click', () => setCamMode('overview', true));
+    $('recenter-btn').addEventListener('click', recenterView);
 
     $('type-filters').innerHTML = TYPES.map((t) =>
       `<label><input type="checkbox" value="${t}" checked /><span style="color:${TYPE_COLORS[t]}">${t}</span></label>`).join('');
@@ -862,10 +919,15 @@
         if (!hadModal) selectNode(null); // close the popup panel
       }
       const ae = document.activeElement;
-      if (e.key === '/' && !(ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName))) {
+      const typing = ae && (/INPUT|TEXTAREA|SELECT/.test(ae.tagName) || ae.isContentEditable);
+      if (e.key === '/' && !typing) {
         e.preventDefault();
         $('search-input').focus();
       }
+      if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!$('modal-overlay').classList.contains('hidden')) return;
+      if (e.key === 'v' || e.key === 'V') setView(flatMap.active ? '3d' : '2d');
+      if (e.key === 'c' || e.key === 'C') recenterView();
     });
 
     // Graph list loads first: every later /api call carries ?graph=<selected>.
@@ -919,12 +981,17 @@
     }, 5000);
   }
 
+  let lastSaveError = null; // toast a disk-save failure once, not every poll
   async function pollHealth() {
     if (document.hidden) return;
     try {
-      await fetch(apiUrl('/api/health'));
-      $('conn-dot').className = 'dot on';
-      $('conn-dot').title = 'connected';
+      const res = await fetch(apiUrl('/api/health'));
+      const h = res.ok ? await res.json().catch(() => ({})) : {};
+      const saveErr = h.saveError || null;
+      $('conn-dot').className = saveErr ? 'dot off' : 'dot on';
+      $('conn-dot').title = saveErr ? `connected, but not saving to disk: ${saveErr}` : 'connected';
+      if (saveErr && saveErr !== lastSaveError) toast(`Not saving to disk: ${saveErr}`, true);
+      lastSaveError = saveErr;
     } catch {
       $('conn-dot').className = 'dot off';
       $('conn-dot').title = 'offline';

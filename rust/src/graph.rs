@@ -155,8 +155,8 @@ fn cosine(a: &[f64], b: &[f64]) -> f64 {
     let mut na = 0.0f64;
     let mut nb = 0.0f64;
     for i in 0..n {
-        let x = a[i] as f64;
-        let y = b[i] as f64;
+        let x = a[i];
+        let y = b[i];
         dot += x * y;
         na += x * x;
         nb += y * y;
@@ -904,19 +904,19 @@ pub fn bfs_subgraph_ids(g: &GraphStore, id: &str, hops: usize) -> Vec<String> {
     let mut visited = HashSet::new();
     visited.insert(id.to_string());
     let mut order = vec![id.to_string()];
-    let mut q = VecDeque::from([id.to_string()]);
-    let mut depth = 0;
-    while let Some(cur) = q.pop_front() {
+    // Track each node's own distance from the start: a single counter bumped
+    // per popped node stops expanding after `hops` nodes, not `hops` levels.
+    let mut q = VecDeque::from([(id.to_string(), 0usize)]);
+    while let Some((cur, depth)) = q.pop_front() {
         if depth >= hops {
             continue;
         }
         for other in g.neighbor_ids(&cur) {
             if visited.insert(other.clone()) {
                 order.push(other.clone());
-                q.push_back(other);
+                q.push_back((other, depth + 1));
             }
         }
-        depth += 1;
     }
     order
 }

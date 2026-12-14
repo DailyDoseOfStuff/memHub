@@ -183,3 +183,131 @@ fn mcp_initialize_lists_tools_and_calls_them() {
         .unwrap()
         .contains("default"));
 }
+
+fn has_label(mgr: &Manager, key: &str, label: &str) -> bool {
+    let store = mgr.open(key).expect("open");
+    let g = store.read().expect("read");
+    g.data.nodes.values().any(|n| n.label == label)
+}
+
+#[test]
+fn bfs_subgraph_counts_hops_per_level() {
+    let dir = temp_dir("bfs");
+    let mgr = Manager::new(dir, false).expect("manager");
+    let key = mgr.default_key.clone();
+    // a - b - c - d, plus a second branch a - e - f
+    let ids: Vec<String> = ["a", "b", "c", "d", "e", "f"]
+        .iter()
+        .map(|l| add_node(&mgr, &key, l))
+        .collect();
+    for (s, t) in [(0, 1), (1, 2), (2, 3), (0, 4), (4, 5)] {
+        let (s, t) = (ids[s].clone(), ids[t].clone());
+        mgr.write(&key, |g| Ok(g.upsert_edge(&s, &t, None, None, None)))
+            .expect("edge");
+    }
+    let store = mgr.open(&key).expect("open");
+    let g = store.read().expect("read");
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    let pick = |ix: &[usize]| sorted(ix.iter().map(|&i| ids[i].clone()).collect());
+    assert_eq!(sorted(graph::bfs_subgraph_ids(&g, &ids[0], 0)), pick(&[0]));
+    assert_eq!(sorted(graph::bfs_subgraph_ids(&g, &ids[0], 1)), pick(&[0, 1, 4]));
+    // Both branches reach depth 2; the old per-node counter only expanded b.
+    assert_eq!(sorted(graph::bfs_subgraph_ids(&g, &ids[0], 2)), pick(&[0, 1, 2, 4, 5]));
+    assert_eq!(sorted(graph::bfs_subgraph_ids(&g, &ids[0], 3)), pick(&[0, 1, 2, 3, 4, 5]));
+}
+
+#[test]
+fn legacy_migration_never_overwrites_a_migrated_graph() {
+    // A stale top-level store.json from the single-graph era.
+    let old_dir = temp_dir("legacy-src");
+    let old = Manager::new(old_dir.clone(), false).expect("manager");
+    let k = old.default_key.clone();
+    add_node(&old, &k, "stale");
+    old.flush(&k, true);
+    let stale_json = std::fs::read(old.graph_dir(&k).join("store.json")).expect("stale json");
+
+    let dir = temp_dir("legacy");
+    let mgr = Manager::new(dir.clone(), false).expect("manager");
+    let key = mgr.default_key.clone();
+    assert_eq!(key, "default");
+    add_node(&mgr, &key, "fresh");
+    drop(mgr);
+
+    // graphs.json lost after migration, legacy file still lying around.
+    std::fs::write(dir.join("store.json"), &stale_json).expect("legacy");
+    std::fs::remove_file(dir.join("graphs.json")).expect("rm registry");
+
+    let mgr = Manager::new(dir, false).expect("manager again");
+    assert!(has_label(&mgr, "default", "fresh"), "migrated graph was replaced");
+    assert!(!has_label(&mgr, "default", "stale"), "stale legacy data was copied in");
+}
+
+#[test]
+fn legacy_migration_copies_into_an_empty_data_dir() {
+    let old_dir = temp_dir("legacy-src2");
+    let old = Manager::new(old_dir, false).expect("manager");
+    let k = old.default_key.clone();
+    add_node(&old, &k, "legacy-node");
+    old.flush(&k, true);
+    let json = std::fs::read(old.graph_dir(&k).join("store.json")).expect("json");
+
+    let dir = temp_dir("legacy-fresh");
+    std::fs::write(dir.join("store.json"), &json).expect("legacy");
+    let mgr = Manager::new(dir, false).expect("manager");
+    assert!(has_label(&mgr, "default", "legacy-node"));
+}
+
+#[test]
+fn failed_save_is_reported_and_retried() {
+    let dir = temp_dir("savefail");
+    let mgr = Manager::new(dir, false).expect("manager");
+    let key = mgr.default_key.clone();
+    add_node(&mgr, &key, "first");
+    let bin = mgr.graph_dir(&key).join("store.bin");
+    // A directory where store.bin should go makes the atomic rename fail.
+    std::fs::remove_file(&bin).expect("rm bin");
+    std::fs::create_dir(&bin).expect("block bin");
+
+    add_node(&mgr, &key, "second");
+    {
+        let store = mgr.open(&key).expect("open");
+        let g = store.read().expect("read");
+        assert!(g.save_error.is_some(), "save failure was swallowed");
+        assert!(g.dirty, "a failed save must leave the store dirty for a retry");
+    }
+
+    std::fs::remove_dir(&bin).expect("unblock");
+    mgr.flush(&key, false);
+    {
+        let store = mgr.open(&key).expect("open");
+        let g = store.read().expect("read");
+        assert!(g.save_error.is_none());
+        assert!(!g.dirty);
+    }
+    let dir = mgr.graph_dir(&key).parent().and_then(|p| p.parent()).expect("data dir").to_path_buf();
+    drop(mgr);
+    let again = Manager::new(dir, false).expect("reopen");
+    assert!(has_label(&again, &key, "second"), "retried save did not reach disk");
+}
+
+#[test]
+fn writes_survive_a_quick_restart() {
+    // Regression: store.bin never encoded (bincode vs #[serde(flatten)]) and
+    // the JSON export waits 30s, so a short MCP session lost every write.
+    let dir = temp_dir("restart");
+    {
+        let mgr = Manager::new(dir.clone(), false).expect("manager");
+        let k = mgr.default_key.clone();
+        add_node(&mgr, &k, "kept");
+        mgr.write(&k, |g| g.add_note("a note", None, vec![], None, None)).expect("note");
+        mgr.flush_all();
+    }
+    let mgr = Manager::new(dir, false).expect("manager again");
+    let k = mgr.default_key.clone();
+    assert!(has_label(&mgr, &k, "kept"), "write lost across restart");
+    let store = mgr.open(&k).expect("open");
+    assert_eq!(store.read().expect("read").data.notes.len(), 1, "note lost across restart");
+}

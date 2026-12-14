@@ -603,6 +603,34 @@ async function main() {
     assert.deepEqual([...g3.communities(['a', 'b', 'c'], [{ source: 'a', target: 'b' }])], [...groups], 'deterministic');
   });
 
+  await t('graph3d pure: view HUD helpers (visibility, camera frame, 2D fit + pick)', async () => {
+    const g3 = require(path.join(__dirname, 'web', 'graph3d.js'));
+    const n = { id: 'a', type: 'file' };
+    assert.equal(g3.isVisible(n, null, null, null), true, 'no filters = visible');
+    assert.equal(g3.isVisible(n, new Set(['note']), null, null), false, 'type filter');
+    assert.equal(g3.isVisible(n, null, new Set(['b']), null), false, 'project filter');
+    assert.equal(g3.isVisible(n, null, null, new Set(['a'])), true, 'focus set');
+    assert.equal(g3.isVisible(undefined, null, null, null), false, 'missing node');
+
+    assert.equal(g3.frameOf([{ x: NaN, y: 0, z: 0 }]), null, 'no finite coords = no frame');
+    const pts = [{ x: -10, y: 0, z: 0 }, { x: 10, y: 0, z: 0 }, { x: 0, y: 10, z: 0 }, { x: 0, y: -10, z: 0 }];
+    const f = g3.frameOf(pts);
+    assert.equal(f.cx === 0 && f.cy === 0 && f.cz === 0 && f.radius === 10, true, 'frame: ' + JSON.stringify(f));
+    const over = g3.cameraFor(f, 'overview', 50, 1);
+    assert.equal(over.pos.z > f.radius && over.lookAt.z === 0, true, 'overview backs off: ' + JSON.stringify(over));
+    const inside = g3.cameraFor(f, 'center', 50, 1);
+    assert.equal(inside.pos.z < f.radius && inside.pos.z > 0, true, 'center sits inside: ' + JSON.stringify(inside));
+
+    const view = g3.fitView(pts, 200, 100, 0);
+    const sx = (p) => p.x * view.scale + view.tx, sy = (p) => -p.y * view.scale + view.ty;
+    for (const p of pts) {
+      assert.equal(sx(p) >= 0 && sx(p) <= 200 && sy(p) >= 0 && sy(p) <= 100, true, 'fit keeps points on screen');
+    }
+    assert.equal(sy(pts[2]) < sy(pts[3]), true, 'y up on screen');
+    assert.equal(g3.pickFlat(pts, view, sx(pts[1]), sy(pts[1])), pts[1], 'click on node picks it');
+    assert.equal(g3.pickFlat(pts, view, 100, 50), null, 'click on empty space picks nothing');
+  });
+
   await t('layout pure: buildLinks + computeLayout deterministic, finite coords', async () => {
     const L = require(path.join(__dirname, 'server', 'src', 'layout.js'));
     const g3 = require(path.join(__dirname, 'web', 'graph3d.js'));

@@ -653,3 +653,64 @@ table.data sub-sess, .agent-group table.data { margin-top: 4px; }
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
 }
 .toast.error { border-left-color: var(--danger); }
+
+/* ---------- 2D canvas & floating view HUD ---------- */
+#graph-2d {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+}
+#view-hud {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  background: rgba(16, 17, 34, 0.84);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.48);
+  white-space: nowrap;
+}
+.hud-seg {
+  display: inline-flex;
+  background: rgba(10, 11, 22, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+.hud-btn {
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.hud-btn:hover { color: var(--text); background: rgba(99, 102, 241, 0.14); }
+.hud-btn.active {
+  color: #fff;
+  background: linear-gradient(180deg, #5b8ac2, #4E79A7);
+  box-shadow: 0 0 12px rgba(78, 121, 167, 0.45);
+}
+.hud-btn.single {
+  border: 1px solid var(--border);
+  background: rgba(20, 20, 42, 0.75);
+}
+.hud-meta {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 0 6px;
+  font-variant-numeric: tabular-nums;
+}
+.hud-meta.pulse {
+  color: #38bdf8;
+  text-shadow: 0 0 10px rgba(56, 189, 248, 0.55);
+}

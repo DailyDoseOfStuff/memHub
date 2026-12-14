@@ -125,7 +125,7 @@ fn print_help() {
     );
 }
 
-fn pct(values: &mut Vec<f64>, p: f64) -> f64 {
+fn pct(values: &mut [f64], p: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
