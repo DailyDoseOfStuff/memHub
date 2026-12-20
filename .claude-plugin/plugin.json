@@ -6,6 +6,6 @@
     "name": "DailyDoseOfStuff"
   },
   "homepage": "https://github.com/DailyDoseOfStuff/memHub",
-  "license": "MITNC-1.0",
+  "license": "LicenseRef-MITNC-1.0",
   "keywords": ["mcp", "memory", "knowledge-graph"]
 }
