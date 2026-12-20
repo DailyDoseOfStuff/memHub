@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="License: Apache-2.0"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-blue" alt="License: MITNC-1.0"/></a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=nodedotjs&logoColor=white" alt="Node 22.12+"/>
   <img src="https://img.shields.io/badge/version-2.1.0-0b7285" alt="Version 2.1.0"/>
   <img src="https://img.shields.io/badge/tests-61%20JS%20%2B%2011%20Rust-118d4f" alt="Tests"/>
@@ -266,4 +266,4 @@ Pull requests and issues are welcome. Please keep the Node core dependency-free,
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE).
+Licensed under MITNC-1.0. See [LICENSE](LICENSE).
