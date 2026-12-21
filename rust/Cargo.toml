@@ -3,7 +3,7 @@ name = "memhub"
 version = "2.1.0"
 edition = "2021"
 description = "Fast, multi-graph memory hub for AI coding agents"
-license = "Apache-2.0"
+license = "LicenseRef-MITNC-1.0"
 
 [lib]
 name = "memhub"
