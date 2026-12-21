@@ -58,6 +58,9 @@
     "test:rust": "cargo test --manifest-path rust/Cargo.toml",
     "test:parity": "node tools/parity.js",
     "bench": "node bench/run.mjs",
+    "build:ui": "cargo build --release --manifest-path rust/ui/Cargo.toml --target wasm32-unknown-unknown && node -e \"require('fs').copyFileSync('rust/ui/target/wasm32-unknown-unknown/release/memhub_ui.wasm','web/memhub_ui.wasm')\"",
+    "test:ui": "cargo test --release --manifest-path rust/ui/Cargo.toml",
+    "bench:ui": "node bench/ui.mjs",
     "eval": "node eval/recall.js"
   },
   "dependencies": {
