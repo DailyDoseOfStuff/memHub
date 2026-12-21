@@ -1,6 +1,6 @@
 {
   "name": "@dailydoseofstuff/memhub",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Cross-model memory and knowledge-graph hub for AI coding agents. Local web UI + MCP server, zero dependencies.",
   "license": "LicenseRef-MITNC-1.0",
   "type": "commonjs",
@@ -54,7 +54,7 @@
     "mcp": "node server/src/mcp.js",
     "embed-server": "node server/src/embed-server.js",
     "setup": "node bin/memhub.js setup",
-    "test": "node test.js",
+    "test": "node test.js && node tests/auto-update.js",
     "test:rust": "cargo test --manifest-path rust/Cargo.toml",
     "test:parity": "node tools/parity.js",
     "bench": "node bench/run.mjs",

@@ -9,6 +9,7 @@ const analyze = require('./analyze');
 const exporter = require('./export');
 
 store.load();
+require('../../tools/update').background();
 
 const TOOLS = [
   {

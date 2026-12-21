@@ -20,7 +20,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-blue" alt="License: MITNC-1.0"/></a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=nodedotjs&logoColor=white" alt="Node 22.12+"/>
-  <img src="https://img.shields.io/badge/version-2.1.0-0b7285" alt="Version 2.1.0"/>
+  <img src="https://img.shields.io/badge/version-2.2.0-0b7285" alt="Version 2.2.0"/>
   <img src="https://img.shields.io/badge/tests-61%20JS%20%2B%2011%20Rust-118d4f" alt="Tests"/>
   <img src="https://img.shields.io/badge/layout-bit--identical-6f42c1" alt="Layout parity"/>
 </p>
@@ -211,6 +211,17 @@ docker compose down
 
 ---
 
+## Auto-update
+
+Each time an agent starts memHub over MCP, a background check (at most once an hour) updates the install, so a push to the default branch reaches it on a later start.
+
+| Install | How it updates |
+|---|---|
+| Git clone, including Gemini and Antigravity plugin clones | Fast-forwards to the default branch and rebuilds `memhubd` if `rust/` changed |
+| Claude Code plugin | Claude Code marketplace auto-update: `memhub setup` turns it on, or use `/plugin` > Marketplaces > memhub-marketplace. It only picks up a new `version`, so bump it in every release |
+
+A clone with local changes, on another branch, or that cannot fast-forward is left alone. Run `memhub update` to check now and see why. Set `MEMHUB_NO_UPDATE=1` to turn the check off. Installs older than 2.2.0 need one manual `git pull`. Whatever is pushed to the default branch runs on every install, so protect that branch.
+
 ## MCP Tools Reference
 
 Point any MCP client at `node <path-to-memhub>/server/src/mcp.js` (the MCP server reads the store directly and works even when the web UI is not running).
@@ -251,6 +262,7 @@ By default, data is stored in `~/.memhub-graph/` (or `server/data/` when present
 | `MEMHUB_ENGINE` | `auto` | Set to `node` to force the JS reference engine |
 | `MEMHUB_NO_EMBED` | unset | Set to `1` to disable local embeddings (lexical-only mode) |
 | `MEMHUB_URL` | `http://127.0.0.1:4777` | Target hub URL for CLI tools and token ledger sync |
+| `MEMHUB_NO_UPDATE` | unset | Set to `1` to turn off auto-update |
 | `MEMHUB_AGENT` | unset | Agent label for per-harness token-savings rollups |
 
 ---

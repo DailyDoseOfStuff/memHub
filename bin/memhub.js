@@ -108,6 +108,7 @@ const TOOLS = {
       console.error(`   claude mcp add memHub -s user -- node "${MCP}"`);
       return false;
     }
+    if (require(path.join(ROOT, 'tools', 'update.js')).enableClaudeAutoUpdate()) console.log('   plugin marketplace auto-update enabled');
     return true;
   },
   cursor() {
@@ -267,6 +268,9 @@ switch (cmd || 'serve') {
     break;
   case 'mcp':
     require(MCP);
+    break;
+  case 'update':
+    require(path.join(ROOT, 'tools', 'update.js')).main(['--force']);
     break;
   case 'setup':
     runSetup(rest);

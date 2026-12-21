@@ -4,6 +4,13 @@
 
 ### Added
 
+- 2.2.0: installs update themselves. When an agent starts memHub over MCP, git
+  clones (including Gemini and Antigravity plugin clones) fast-forward to the
+  default branch at most once an hour and rebuild the Rust engine if it changed.
+  Clones with local changes or on another branch are left alone. `memhub update`
+  runs the check now; `MEMHUB_NO_UPDATE=1` turns it off.
+- `memhub setup` turns on Claude Code auto-update for the memHub marketplace.
+
 - Neural view at `/`: a Rust graph renderer compiled to WebAssembly
   (`rust/ui`), drawn with WebGL2 as a wireframe brain or a spiral galaxy, with a
   HUD for recent edits, activity, vault stats, search, node details and live

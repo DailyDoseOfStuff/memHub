@@ -6,6 +6,35 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+fn spawn_updater() {
+    if std::env::var_os("MEMHUB_NO_UPDATE").is_some() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(script) = exe.ancestors().map(|dir| dir.join("tools").join("update.js")).find(|file| file.is_file()) else {
+        return;
+    };
+    let mut command = std::process::Command::new("node");
+    command.arg(script).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0200);
+        keep_std_handles_private();
+    }
+    let _ = command.spawn();
+}
+
+#[cfg(windows)]
+fn keep_std_handles_private() {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    extern "system" {
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+    for handle in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+        unsafe { SetHandleInformation(handle, 1, 0) };
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cmd = "serve".to_string();
@@ -75,6 +104,7 @@ fn main() {
 
     match cmd.as_str() {
         "mcp" => {
+            spawn_updater();
             mgr.start_saver();
             if let Err(e) = mcp::run(mgr) {
                 eprintln!("[memhub] mcp: {}", e);

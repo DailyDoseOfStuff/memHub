@@ -18,6 +18,7 @@ const ENV = {
   MEMHUB_PORT: String(PORT),
   MEMHUB_DATA: DATA,
   MEMHUB_NO_EMBED: '1',
+  MEMHUB_NO_UPDATE: '1',
   // This suite is the JS reference conformance test; keep the optional Rust
   // engine from taking over even when its release binary is present.
   MEMHUB_ENGINE: 'node',
