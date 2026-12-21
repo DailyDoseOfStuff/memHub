@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>memHub</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <main id="main">
+    <!-- Full-bleed Black Galaxy graph canvas -->
+    <div id="graph-pane">
+      <div id="graph-3d"></div>
+      <div id="graph-2d" class="hidden"></div>
+      <div id="starfield" aria-hidden="true"></div>
+      <div id="graph-empty" class="empty hidden">Empty graph &mdash; connect your first model agent via MCP, or add a node.</div>
+      <div id="recents" class="hidden"></div>
+
+      <!-- Minimal floating top-left pill: brand + search pop-up + tools pop-up -->
+      <div id="corner-left" class="float-cluster">
+        <div class="float-pill brand-pill">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/>
+            <path d="M8.5 7.5 11 15.5M15.5 7.5 13 15.5M9 6h6"/>
+          </svg>
+          <span>memHub</span>
+          <span id="conn-dot" class="dot off" title="checking..."></span>
+        </div>
+        <button id="search-pop-btn" class="float-pill icon-pill" title="Search nodes ( / )">Search <kbd>/</kbd></button>
+        <button id="menu-pop-btn" class="float-pill icon-pill" title="Actions, filters &amp; graph tools">Menu</button>
+        <button id="add-node-btn" class="float-pill accent-pill" title="Create node">+ Node</button>
+      </div>
+
+      <!-- Floating Search Pop-up -->
+      <div id="search-wrap" class="float-popup hidden">
+        <input id="search-input" type="text" placeholder="Search nodes, files, concepts... (Esc to close)" autocomplete="off" spellcheck="false" />
+        <div id="search-results" class="dropdown hidden"></div>
+      </div>
+
+      <!-- Floating Menu / Tools & Filters Pop-up -->
+      <div id="menu-popup" class="float-popup hidden">
+        <div class="pop-section">
+          <div class="pop-label">Graph</div>
+          <div class="graph-picker">
+            <select id="graph-select" title="Switch between isolated project graphs" autocomplete="off">
+              <option value="">Loading graphs...</option>
+            </select>
+            <span id="readonly-badge" class="badge hidden" title="All projects is a cumulative, read-only view">read-only</span>
+          </div>
+        </div>
+        <div class="pop-section">
+          <div class="pop-label">Project Galaxy</div>
+          <select id="project-filter" title="Filter the graph by project galaxy" autocomplete="off">
+            <option value="">All projects</option>
+          </select>
+        </div>
+        <div class="pop-section">
+          <div class="pop-label">Node Types</div>
+          <div id="type-filters" class="filters"></div>
+        </div>
+        <div class="pop-section">
+          <div class="pop-label">Tools</div>
+          <div class="pop-actions">
+            <button id="dashboard-btn" class="btn" title="Token savings dashboard">Savings</button>
+            <button id="stats-btn" class="btn" title="Graph statistics">Stats</button>
+            <button id="log-btn" class="btn" title="Recent activity log">Log</button>
+            <button id="backup-btn" class="btn" title="Write full backup">Backup</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Minimal floating top-right pill: token savings + Nodes/Projects sidebar toggle -->
+      <div id="corner-right" class="float-cluster">
+        <div id="token-bar" class="token-bar" title="Tokens saved vs full-fat context (click for dashboard)">
+          <div id="token-bar-fill"></div>
+          <span id="token-bar-label">&ndash;</span>
+        </div>
+        <button id="library-open-btn" class="float-pill icon-pill" title="Toggle Nodes &amp; Projects sidebar">Nodes &amp; Projects</button>
+      </div>
+
+      <!-- Bottom-left pin toggle for Left Description Sidebar -->
+      <button id="sidebar-toggle" class="float-pill icon-pill" title="Pin node details panel open">Details</button>
+
+      <!-- Bottom-center sleek View & Semantic Zoom HUD -->
+      <div id="view-hud" aria-label="Graph view controls">
+        <div class="hud-seg" role="group" aria-label="Graph view mode">
+          <button id="view-3d-btn" class="hud-btn active" title="3D interactive link universe (V)">3D</button>
+          <button id="view-2d-btn" class="hud-btn" title="2D top-down clustered map (V)">2D Clusters</button>
+        </div>
+        <div id="cam-mode-group" class="hud-seg" role="group" aria-label="3D camera viewpoint">
+          <button id="cam-center-btn" class="hud-btn active" title="View from the center of the graph looking outward">Inside</button>
+          <button id="cam-overview-btn" class="hud-btn" title="Orbit outside to view the full constellation">Overview</button>
+        </div>
+        <button id="recenter-btn" class="hud-btn single" title="Re-center camera (C)">Center</button>
+        <span id="live-status" class="hud-meta" title="Live graph sync status"></span>
+        <span id="lod-badge" class="hud-lod" title="Semantic zoom detail: zoom out for big picture, zoom in for symbols">Big Picture</span>
+      </div>
+    </div>
+
+    <!-- LEFT Sidebar: Selected Node Description, Provenance, Neighbors & Notes -->
+    <aside id="sidebar" aria-label="Node description and details">
+      <button id="sidebar-close" class="btn subtle" title="Close panel">&#10005;</button>
+      <div id="sidebar-body"></div>
+    </aside>
+
+    <!-- RIGHT Sidebar: Nodes & Projects Directory -->
+    <aside id="library" aria-label="Nodes and projects">
+      <div id="library-head">
+        <span class="lib-title">Nodes &amp; Projects</span>
+        <button id="library-collapse" class="btn subtle" title="Collapse sidebar">&raquo;</button>
+      </div>
+      <input id="library-search" type="text" placeholder="Filter nodes &amp; projects..." autocomplete="off" spellcheck="false" />
+      <div id="library-body"></div>
+    </aside>
+  </main>
+
+  <div id="modal-overlay" class="modal-overlay hidden"></div>
+  <div id="toasts"></div>
+
+  <script src="/boot.js"></script>
+</body>
+</html>

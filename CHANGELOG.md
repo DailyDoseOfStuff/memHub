@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Neural view at `/`: a Rust graph renderer compiled to WebAssembly
+  (`rust/ui`), drawn with WebGL2 as a wireframe brain or a spiral galaxy, with a
+  HUD for recent edits, activity, vault stats, search, node details and live
+  updates. `npm run build:ui`, `npm run test:ui`, `npm run bench:ui`.
+- `bench/ui-seed.mjs` and `bench/ui.mjs`: synthetic large graphs and a timing
+  run for the renderer.
+
+### Changed
+
+- The previous web UI moved to `/classic.html`.
+- The Node static server serves `.wasm` as `application/wasm`.
+
 ## 2.1.0
 
 Graph intelligence, shared by every surface (REST, MCP, CLI), plus code-graph

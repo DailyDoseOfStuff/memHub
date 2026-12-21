@@ -68,7 +68,19 @@ memhub_recall { "query": "current project decisions", "budget": 1500 }
 
 ## Interactive Graph UI
 
-The built-in web interface (`http://127.0.0.1:4777`) is built with vanilla JS, vendored Three.js, and Canvas 2D—no bundler, no CDN calls, and GPU-batched rendering for smooth 60 FPS interaction.
+`http://127.0.0.1:4777` opens the **neural view**: a Rust renderer compiled to WebAssembly (`rust/ui`, no dependencies, 124 KB) that draws your graph as a wireframe **brain** or a spiral **galaxy** with WebGL2. Rust does the layout, camera, picking and labels; a small JS file only feeds the GPU and the HUD (recent edits, activity, vault stats, search, node details, live updates).
+
+| Key | What it does |
+|---|---|
+| `B` / `G` | Brain view / galaxy view (morphs between them) |
+| Drag, right-drag, wheel | Orbit, pan, zoom |
+| Click a node | Red links to its neighbours, details on the right |
+| `/` | Search node labels and ids |
+| `Space`, `R`, `F`, `Esc` | Spin, reset, focus selection, close |
+
+Rebuild it with `npm run build:ui` (needs the `wasm32-unknown-unknown` Rust target); `npm run test:ui` and `npm run bench:ui -- <store.json>` test and time it. The prebuilt `web/memhub_ui.wasm` is committed, so serving needs no build step.
+
+The previous UI, with editing, filters, the savings dashboard and backups, is at `/classic.html`. It is built with vanilla JS, vendored Three.js, and Canvas 2D—no bundler, no CDN calls, and GPU-batched rendering for smooth 60 FPS interaction.
 
 | View / Control | Shortcut | What it does |
 |---|---|---|
