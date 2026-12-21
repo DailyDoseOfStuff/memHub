@@ -217,10 +217,10 @@ Each time an agent starts memHub over MCP, a background check (at most once an h
 
 | Install | How it updates |
 |---|---|
-| Git clone, including Gemini and Antigravity plugin clones | Fast-forwards to the default branch and rebuilds `memhubd` if `rust/` changed |
+| Git clone, including clones in the Gemini and Antigravity plugin or extension folders | Fast-forwards to the default branch and rebuilds `memhubd` if `rust/` changed |
 | Claude Code plugin | Claude Code marketplace auto-update: `memhub setup` turns it on, or use `/plugin` > Marketplaces > memhub-marketplace. It only picks up a new `version`, so bump it in every release |
 
-A clone with local changes, on another branch, or that cannot fast-forward is left alone. Run `memhub update` to check now and see why. Set `MEMHUB_NO_UPDATE=1` to turn the check off. Installs older than 2.2.0 need one manual `git pull`. Whatever is pushed to the default branch runs on every install, so protect that branch.
+A clone with local changes, on another branch, or that cannot fast-forward is left alone. Run `memhub update` to check now and see why. Set `MEMHUB_NO_UPDATE=1` to turn the check off. Installs older than 2.2.0 need one manual `git pull`, plus `cargo build --release --manifest-path rust/Cargo.toml` if they run `memhubd`. Whatever is pushed to the default branch runs on every install, so protect that branch.
 
 ## MCP Tools Reference
 

@@ -1,11 +1,11 @@
 # Changelog
 
-## Unreleased
+## 2.2.0
 
 ### Added
 
 - 2.2.0: installs update themselves. When an agent starts memHub over MCP, git
-  clones (including Gemini and Antigravity plugin clones) fast-forward to the
+  clones (including ones in Gemini and Antigravity plugin folders) fast-forward to the
   default branch at most once an hour and rebuild the Rust engine if it changed.
   Clones with local changes or on another branch are left alone. `memhub update`
   runs the check now; `MEMHUB_NO_UPDATE=1` turns it off.
