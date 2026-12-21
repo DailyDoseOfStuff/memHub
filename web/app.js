@@ -1,6 +1,265 @@
-/* memHub app controller: graph, sidebar, search, modals, toasts. */
+/* memHub app controller: binary MHG1/MHL1 transport, graph, sidebar, search, modals, Global Token Savings UI. */
 (function () {
   'use strict';
+
+  const TYPE_COLORS = {
+    project: '#a78bfa',
+    folder: '#38bdf8',
+    file: '#60a5fa',
+    function: '#22d3ee',
+    variable: '#2dd4bf',
+    concept: '#f472b6',
+    person: '#fbbf24',
+    decision: '#34d399',
+    session: '#f87171',
+    note: '#94a3b8',
+  };
+  const TYPES = Object.keys(TYPE_COLORS);
+  const BIN_TYPE_MAP = ['project', 'file', 'function', 'variable', 'concept', 'person', 'decision', 'session', 'note', 'folder'];
+  const BIN_EDGE_TYPE_MAP = ['related', 'contains', 'defines', 'used-in', 'imports', 'calls', 'depends-on', 'other'];
+
+  const align4 = (n) => (n + 3) & ~3;
+  const _td = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
+
+  function decodeArenaSlice(arena, off, len, td) {
+    if (!len) return '';
+    if (off + len > arena.length) return '';
+    if (len <= 64) {
+      let ascii = true;
+      for (let i = 0; i < len; i++) {
+        if (arena[off + i] >= 0x80) { ascii = false; break; }
+      }
+      if (ascii) {
+        let s = '';
+        for (let i = 0; i < len; i++) s += String.fromCharCode(arena[off + i]);
+        return s;
+      }
+    }
+    return td ? td.decode(arena.subarray(off, off + len)) : '';
+  }
+
+  /**
+   * Decode binary "MHG1" graph buffer into lightweight nodes + columnar typed arrays.
+   * Returns null if buffer header or bounds are invalid.
+   */
+  function decodeGraphBin(buf) {
+    if (!buf || buf.byteLength < 32) return null;
+    const u8 = new Uint8Array(buf);
+    if (u8[0] !== 0x4d || u8[1] !== 0x48 || u8[2] !== 0x47 || u8[3] !== 0x31) return null;
+    const dv = new DataView(buf);
+    const rev = Number(dv.getBigUint64(4, true));
+    const N = dv.getUint32(12, true);
+    const E = dv.getUint32(16, true);
+    const embedCount = dv.getUint32(20, true);
+    const embedSumAt = Number(dv.getBigUint64(24, true));
+
+    const minSize = 32 + align4(N) * 2 + N * 20 + align4(N * 2) * 4 + E * 12 + align4(E) + 8;
+    if (minSize > buf.byteLength) return null;
+
+    let off = 32;
+    const nodeTypes = new Uint8Array(buf, off, N); off += align4(N);
+    const nodeTiers = new Uint8Array(buf, off, N); off += align4(N);
+    const nodeDegs = new Uint32Array(buf, off, N); off += N * 4;
+    const nodeProjIdx = new Int32Array(buf, off, N); off += N * 4;
+    const nodeIdOff = new Uint32Array(buf, off, N); off += N * 4;
+    const nodeIdLen = new Uint16Array(buf, off, N); off += align4(N * 2);
+    const nodeLabelOff = new Uint32Array(buf, off, N); off += N * 4;
+    const nodeLabelLen = new Uint16Array(buf, off, N); off += align4(N * 2);
+    const nodeDescOff = new Uint32Array(buf, off, N); off += N * 4;
+    const nodeDescLen = new Uint16Array(buf, off, N); off += align4(N * 2);
+    const nodeNoteCount = new Uint16Array(buf, off, N); off += align4(N * 2);
+
+    const edgeSrc = new Uint32Array(buf, off, E); off += E * 4;
+    const edgeTgt = new Uint32Array(buf, off, E); off += E * 4;
+    const edgeType = new Uint8Array(buf, off, E); off += align4(E);
+    const edgeWeight = new Float32Array(buf, off, E); off += E * 4;
+
+    if (off + 4 > buf.byteLength) return null;
+    const graphKeyLen = dv.getUint32(off, true); off += 4;
+    if (off + graphKeyLen + 4 > buf.byteLength) return null;
+    const graphKey = _td ? _td.decode(new Uint8Array(buf, off, graphKeyLen)) : '';
+
+    // Support either raw or 4B-aligned graphKey padding before arenaLen
+    let arenaHdrOff = off + graphKeyLen;
+    const alignedHdrOff = off + align4(graphKeyLen);
+    if (arenaHdrOff !== alignedHdrOff && alignedHdrOff + 4 <= buf.byteLength) {
+      const lenUnaligned = dv.getUint32(arenaHdrOff, true);
+      const lenAligned = dv.getUint32(alignedHdrOff, true);
+      const endUnaligned = arenaHdrOff + 4 + lenUnaligned;
+      const endAligned = alignedHdrOff + 4 + lenAligned;
+      if (endUnaligned !== buf.byteLength && (endAligned === buf.byteLength || align4(endAligned) === buf.byteLength)) {
+        arenaHdrOff = alignedHdrOff;
+      }
+    }
+
+    const arenaLen = dv.getUint32(arenaHdrOff, true);
+    const arenaStart = arenaHdrOff + 4;
+    if (arenaStart + arenaLen > buf.byteLength) return null;
+    const arena = new Uint8Array(buf, arenaStart, arenaLen);
+
+    const nodes = new Array(N);
+    let topoHash = (rev ^ Math.imul(N, 2654435761) ^ Math.imul(E, 2246822519)) >>> 0;
+    for (let i = 0; i < N; i++) {
+      const id = decodeArenaSlice(arena, nodeIdOff[i], nodeIdLen[i], _td);
+      const label = decodeArenaSlice(arena, nodeLabelOff[i], nodeLabelLen[i], _td);
+      const desc = nodeDescLen[i] ? decodeArenaSlice(arena, nodeDescOff[i], nodeDescLen[i], _td) : '';
+      const type = BIN_TYPE_MAP[nodeTypes[i]] || 'note';
+      nodes[i] = {
+        id,
+        type,
+        label,
+        meta: desc ? { desc } : null,
+        _tier: nodeTiers[i],
+        _deg: nodeDegs[i],
+        _projIdx: nodeProjIdx[i],
+        _noteCount: nodeNoteCount[i],
+        _search: (label + ' ' + type + ' ' + desc).toLowerCase(),
+      };
+    }
+    const sampleStep = Math.max(1, (E / 64) | 0);
+    for (let i = 0; i < E; i += sampleStep) {
+      topoHash = (topoHash ^ Math.imul(edgeSrc[i] + 1, 2654435761) ^ Math.imul(edgeTgt[i] + 7, 2246822519)) >>> 0;
+    }
+
+    return {
+      rev,
+      graph: graphKey,
+      embedRev: `${embedCount}:${embedSumAt}`,
+      nodes,
+      edges: [],
+      notes: [],
+      _bin: {
+        N, E, topoHash,
+        nodeTypes, nodeTiers, nodeDegs, nodeProjIdx,
+        edgeSrc, edgeTgt, edgeType, edgeWeight,
+      },
+    };
+  }
+
+  /**
+   * Decode binary "MHL1" layout buffer into typed positions & link arrays.
+   * Returns null if header or bounds are invalid.
+   */
+  function decodeLayoutBin(buf) {
+    if (!buf || buf.byteLength < 40) return null;
+    const u8 = new Uint8Array(buf);
+    if (u8[0] !== 0x4d || u8[1] !== 0x48 || u8[2] !== 0x4c || u8[3] !== 0x31) return null;
+    const dv = new DataView(buf);
+    const flags = dv.getUint32(4, true);
+    const N = dv.getUint32(8, true);
+    const L = dv.getUint32(12, true);
+    const hashLen = dv.getUint32(16, true);
+    const hash = hashLen > 0 && _td
+      ? _td.decode(new Uint8Array(buf, 20, Math.min(20, hashLen)))
+      : null;
+
+    const minSize = 40 + N * 12 + L * 12 + align4(L) + N * 4 + align4(N * 2) + 4;
+    if (minSize > buf.byteLength) return null;
+
+    let off = 40;
+    const positions = new Float32Array(buf, off, N * 3); off += N * 12;
+    const linkSrc = new Uint32Array(buf, off, L); off += L * 4;
+    const linkTgt = new Uint32Array(buf, off, L); off += L * 4;
+    const linkFlags = new Uint8Array(buf, off, L); off += align4(L);
+    const linkWeight = new Float32Array(buf, off, L); off += L * 4;
+    const nodeIdOff = new Uint32Array(buf, off, N); off += N * 4;
+    const nodeIdLen = new Uint16Array(buf, off, N); off += align4(N * 2);
+
+    if (off + 4 > buf.byteLength) return null;
+    const arenaLen = dv.getUint32(off, true); off += 4;
+    if (off + arenaLen > buf.byteLength) return null;
+    const arena = new Uint8Array(buf, off, arenaLen);
+
+    const nodeIds = new Array(N);
+    const idToIdx = new Map();
+    for (let i = 0; i < N; i++) {
+      const id = decodeArenaSlice(arena, nodeIdOff[i], nodeIdLen[i], _td);
+      nodeIds[i] = id;
+      idToIdx.set(id, i);
+    }
+
+    return {
+      _bin: true,
+      status: (flags & 1) ? 'ready' : 'stale',
+      hash,
+      N,
+      L,
+      positions,
+      linkSrc,
+      linkTgt,
+      linkFlags,
+      linkWeight,
+      nodeIds,
+      idToIdx,
+    };
+  }
+
+  /**
+   * Normalize /api/tokens response across both legacy and global multi-source schemas.
+   */
+  function extractTokenSummary(t) {
+    const src = t && typeof t === 'object' ? t : {};
+    const all = (src.all && typeof src.all === 'object')
+      ? { calls: Number(src.all.calls) || 0, used: Number(src.all.used) || 0, saved: Number(src.all.saved) || 0 }
+      : { calls: 0, used: 0, saved: 0 };
+
+    const rawBySource = src.bySource && typeof src.bySource === 'object' ? src.bySource : null;
+    const normBucket = (b) => ({
+      calls: Number(b && b.calls) || 0,
+      used: Number(b && b.used) || 0,
+      saved: Number(b && b.saved) || 0,
+    });
+    const recallRaw = rawBySource && (rawBySource.recall || rawBySource.graph || rawBySource.knowledgeGraph || rawBySource['knowledge-graph']);
+    const termRaw = rawBySource && (rawBySource.terminal || rawBySource.compaction || rawBySource.terminalCompaction || rawBySource['terminal-compaction']);
+
+    const recall = recallRaw ? normBucket(recallRaw) : (rawBySource ? { calls: 0, used: 0, saved: 0 } : { ...all });
+    const terminal = termRaw ? normBucket(termRaw) : { calls: 0, used: 0, saved: 0 };
+
+    const bySource = [];
+    if (rawBySource) {
+      for (const [k, v] of Object.entries(rawBySource)) {
+        if (!v || typeof v !== 'object') continue;
+        bySource.push({ key: k, ...normBucket(v) });
+      }
+    }
+
+    const byGraph = [];
+    if (Array.isArray(src.byGraph)) {
+      for (const g of src.byGraph) {
+        if (!g || typeof g !== 'object') continue;
+        byGraph.push({
+          key: g.key || g.graph || g.name || 'default',
+          name: g.name || g.key || g.graph || 'default',
+          calls: Number(g.calls) || 0,
+          used: Number(g.used) || 0,
+          saved: Number(g.saved) || 0,
+          recallSaved: Number(g.recallSaved ?? g.recall?.saved ?? 0) || 0,
+          terminalSaved: Number(g.terminalSaved ?? g.terminal?.saved ?? 0) || 0,
+        });
+      }
+    } else if (src.byGraph && typeof src.byGraph === 'object') {
+      for (const [k, g] of Object.entries(src.byGraph)) {
+        if (!g || typeof g !== 'object') continue;
+        byGraph.push({
+          key: k,
+          name: g.name || k,
+          calls: Number(g.calls) || 0,
+          used: Number(g.used) || 0,
+          saved: Number(g.saved) || 0,
+          recallSaved: Number(g.recallSaved ?? g.recall?.saved ?? 0) || 0,
+          terminalSaved: Number(g.terminalSaved ?? g.terminal?.saved ?? 0) || 0,
+        });
+      }
+    }
+    byGraph.sort((a, b) => b.saved - a.saved || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+
+    return { all, recall, terminal, bySource, byGraph };
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { decodeGraphBin, decodeLayoutBin, extractTokenSummary, BIN_TYPE_MAP, BIN_EDGE_TYPE_MAP };
+  }
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
   // Crash surfacing: an uncaught init error otherwise looks like "the page is dead".
   window.addEventListener('error', (e) => {
@@ -14,29 +273,17 @@
     b.textContent = 'JS error: ' + (e.message || e.error) + ' @ ' + (e.filename || '?') + ':' + (e.lineno || '?');
   });
 
-  const TYPE_COLORS = {
-    project: '#a78bfa',
-    file: '#60a5fa',
-    function: '#22d3ee',
-    variable: '#2dd4bf',
-    concept: '#f472b6',
-    person: '#fbbf24',
-    decision: '#34d399',
-    session: '#f87171',
-    note: '#94a3b8',
-  };
-  const TYPES = Object.keys(TYPE_COLORS);
-
   const $ = (id) => document.getElementById(id);
   let graphData = { nodes: [], edges: [] };
   let nodeById = new Map();
-  let libGroupsCache = null; // { rev, groups, noteCount }
+  let libGroupsCache = null;
+  let libraryDirty = false;
   let selectedNodeId = null;
   let forceGraph = null;
   let graph3d = null;
   let graph2d = null;
-  let viewMode = '3d'; // '3d' | '2d'
-  let camMode = 'center'; // 'center' | 'overview'
+  let viewMode = '3d';
+  let camMode = 'center';
   try {
     const savedView = localStorage.getItem('memhub-view-mode');
     if (savedView === '2d' || savedView === '3d') viewMode = savedView;
@@ -49,25 +296,29 @@
   let recents = [];
   try { recents = JSON.parse(localStorage.getItem('memhub-recents') || '[]'); if (!Array.isArray(recents)) recents = []; } catch { recents = []; }
 
-  /* ---------- graph selection (isolated project graphs + cumulative view) ----------
-     Every /api/... request carries ?graph=<selected key>. "*" is the cumulative
-     read-only graph; writes stay disabled while it is selected. */
   const GRAPH_LS_KEY = 'memhub.graph';
   const CUMULATIVE_KEY = '*';
   let selectedGraph = '';
   let graphReadOnly = false;
-  let graphsMeta = null; // last GET /api/graphs payload
+  let graphsMeta = null;
   try { selectedGraph = localStorage.getItem(GRAPH_LS_KEY) || ''; } catch { selectedGraph = ''; }
 
-  // Append the selected graph to an API path, respecting an existing query
-  // string. /api/graphs is graph-agnostic, so it never gets the param.
+  let graphBinUnsupported = false;
+  let layoutBinUnsupported = false;
+  let graphInFlightGraph = null;
+  let graphLoadSeq = 0;
+  let layoutInFlightGraph = null;
+  let layoutLoadSeq = 0;
+  let tokensInFlight = false;
+  let healthInFlight = false;
+  let lastSidebarRev = null;
+
   function apiUrl(path) {
-    if (!selectedGraph) return path; // bootstrap: graph list not loaded yet
+    if (!selectedGraph) return path;
     if (path === '/api/graphs' || path.indexOf('/api/graphs?') === 0) return path;
     return path + (path.indexOf('?') >= 0 ? '&' : '?') + 'graph=' + encodeURIComponent(selectedGraph);
   }
 
-  /* ---------- fetch + toast ---------- */
   async function api(path, opts) {
     const res = await fetch(apiUrl(path), opts);
     let body = {};
@@ -115,8 +366,6 @@
   async function loadGraphs() {
     let body = null;
     try {
-      // Raw fetch: this endpoint is graph-agnostic, and a failure (older
-      // backend) must fall back quietly instead of raising an error toast.
       const res = await fetch(apiUrl('/api/graphs'));
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       body = await res.json();
@@ -125,7 +374,6 @@
     }
     graphsMeta = body && Array.isArray(body.graphs) ? body : null;
     if (!graphsMeta) {
-      // Older backend without /api/graphs: single default graph, no param.
       selectedGraph = '';
       graphReadOnly = false;
       if (forceGraph) forceGraph.setGraph('');
@@ -180,9 +428,9 @@
     }
   }
 
-  // Drop every per-graph cache/state so the next fetch starts clean.
   function resetViewState() {
     graphRev = null;
+    lastSidebarRev = null;
     lastLayoutHash = undefined;
     lastMembershipKey = '';
     window.__memhubMembers = null;
@@ -193,11 +441,14 @@
     closeModal();
     $('search-results').classList.add('hidden');
     $('graph-empty').classList.add('hidden');
+    const main = $('main');
+    if (main) main.classList.remove('big-graph');
     graphData = { nodes: [], edges: [] };
     knownNodeIds = null;
     knownEdgeIds = null;
     nodeById = new Map();
     libGroupsCache = null;
+    libraryDirty = false;
     if (forceGraph) { forceGraph.setGraph(selectedGraph); forceGraph.reset(); }
     renderLibrary();
     renderSidebar();
@@ -212,88 +463,180 @@
     renderGraphSelect();
     syncReadOnly();
     resetViewState();
-    // Layout first: the graph renders its final coordinates in one pass instead
-    // of simulating 10k nodes, then re-rendering when the map lands.
     await loadLayout().catch(() => {});
     await loadGraph(true).catch(() => {});
     pollTokens();
     renderRecents();
   }
 
-  /* ---------- graph ---------- */
-  let graphRev = null; // server graph revision we last received (?rev= poll)
-  async function loadGraph(quiet) {
-    // ?rev= short-circuit: server replies {unchanged} (tiny) unless the graph
-    // actually changed — the 5s poll used to re-download 16MB and starve
-    // click-driven fetches (sidebar, modals) on the same connection.
-    // Don't short-circuit while we have nothing on screen: an empty graphData
-    // holding a rev would poll as {unchanged} forever (blank view, no retry).
-    const reqGraph = selectedGraph;
-    const canRev = graphRev != null && graphData.nodes.length > 0;
-    const res = await fetch(apiUrl('/api/graph' + (canRev ? '?rev=' + graphRev : '')));
-    if (!res.ok) {
-      if (!quiet) toast(`Error: HTTP ${res.status}`, true);
-      throw new Error(`HTTP ${res.status}`);
-    }
-    const text = await res.text();
-    if (reqGraph !== selectedGraph) return; // switched graphs while in flight
-    let data;
-    try {
-      data = JSON.parse(text);
-    } catch (err) {
-      graphRev = null; // truncated/garbled payload: force a full refetch next poll
-      throw err;
-    }
-    if (data.unchanged) return;
-    if (reqGraph !== selectedGraph) return;
-    const nextNodes = data.nodes || [];
-    const nextEdges = data.edges || [];
-    const addedNodeIds = [];
-    const addedEdgeIds = [];
-    if (knownNodeIds !== null) {
-      for (const n of nextNodes) if (!knownNodeIds.has(n.id)) addedNodeIds.push(n.id);
-      for (const e of nextEdges) if (e.id && !knownEdgeIds.has(e.id)) addedEdgeIds.push(e.id);
-    }
-    knownNodeIds = new Set(nextNodes.map((n) => n.id));
-    knownEdgeIds = new Set(nextEdges.map((e) => e.id).filter(Boolean));
+  /* ---------- graph loading (binary MHG1 fast path + JSON fallback) ---------- */
+  let graphRev = null;
 
-    graphRev = data.rev;
-    graphData = data;
-    nodeById = new Map(nextNodes.map((n) => [n.id, n]));
-    libGroupsCache = null;
-    $('graph-empty').classList.toggle('hidden', nextNodes.length > 0);
-    forceGraph.setData(graphData);
-    updateLiveHud(nextNodes.length, nextEdges.length, addedNodeIds.length);
-    if (addedNodeIds.length || addedEdgeIds.length) {
-      forceGraph.notifyAdded(addedNodeIds, addedEdgeIds);
-      if (addedNodeIds.length) {
-        toast('+' + addedNodeIds.length + ' node' + (addedNodeIds.length === 1 ? '' : 's') + ' added to graph');
+  async function fetchGraphPayload(canRev) {
+    const revQ = canRev ? '?rev=' + graphRev : '';
+    if (!graphBinUnsupported) {
+      try {
+        const res = await fetch(apiUrl('/api/graph.bin' + revQ));
+        if (res.status === 404 || res.status === 501) {
+          graphBinUnsupported = true;
+        } else if (res.ok) {
+          const buf = await res.arrayBuffer();
+          if (buf.byteLength >= 4) {
+            const u8 = new Uint8Array(buf);
+            if (u8[0] === 0x4d && u8[1] === 0x48 && u8[2] === 0x47 && u8[3] === 0x31) {
+              const decoded = decodeGraphBin(buf);
+              if (decoded) return decoded;
+            } else {
+              const txt = _td ? _td.decode(buf).trim() : '';
+              if (txt.startsWith('{')) return JSON.parse(txt);
+            }
+          }
+        }
+      } catch {
+        // Fall through to JSON /api/graph
       }
     }
-    renderProjectFilter();
-    applyGraphFilter();
-    renderLibrary();
-    if (selectedNodeId && !nodeById.has(selectedNodeId)) {
-      selectedNodeId = null;
-      renderSidebar();
+    const res = await fetch(apiUrl('/api/graph' + revQ));
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch (err) {
+      graphRev = null;
+      throw err;
     }
   }
 
-  /* ---------- server layout (deterministic 3D seed + union graph) ---------- */
-  let lastLayoutHash = undefined; // undefined = never fetched
+  async function loadGraph(quiet) {
+    if (quiet && graphInFlightGraph === selectedGraph) return;
+    const reqGraph = selectedGraph;
+    const seq = ++graphLoadSeq;
+    graphInFlightGraph = reqGraph;
+    try {
+      const canRev = graphRev != null && graphData.nodes.length > 0;
+      const data = await fetchGraphPayload(canRev);
+      if (reqGraph !== selectedGraph || seq !== graphLoadSeq) return;
+      if (!data || data.unchanged) return;
+      if (canRev && data.rev != null && data.rev === graphRev && graphData.nodes.length > 0) return;
+
+      const nextNodes = data.nodes || [];
+      const nextEdges = data.edges || [];
+      const eCount = data._bin ? data._bin.E : nextEdges.length;
+
+      for (let i = 0; i < nextNodes.length; i++) {
+        const n = nextNodes[i];
+        if (n._search === undefined) {
+          const desc = n.meta && typeof n.meta.desc === 'string' ? n.meta.desc : '';
+          n._search = ((n.label || '') + ' ' + (n.type || '') + ' ' + desc).toLowerCase();
+        }
+      }
+
+      const addedNodeIds = [];
+      const addedEdgeIds = [];
+      if (knownNodeIds !== null) {
+        for (let i = 0; i < nextNodes.length; i++) {
+          if (!knownNodeIds.has(nextNodes[i].id)) addedNodeIds.push(nextNodes[i].id);
+        }
+        if (!data._bin && knownEdgeIds !== null && nextEdges.length <= 15000) {
+          for (let i = 0; i < nextEdges.length; i++) {
+            const e = nextEdges[i];
+            if (e.id && !knownEdgeIds.has(e.id)) addedEdgeIds.push(e.id);
+          }
+        }
+      }
+      knownNodeIds = new Set(nextNodes.map((n) => n.id));
+      knownEdgeIds = (!data._bin && nextEdges.length <= 15000)
+        ? new Set(nextEdges.map((e) => e.id).filter(Boolean))
+        : null;
+
+      graphRev = data.rev;
+      graphData = data;
+      const nextMap = new Map();
+      for (let i = 0; i < nextNodes.length; i++) nextMap.set(nextNodes[i].id, nextNodes[i]);
+      nodeById = nextMap;
+      libGroupsCache = null;
+
+      const mainEl = $('main');
+      if (mainEl) mainEl.classList.toggle('big-graph', nextNodes.length > 2500);
+      $('graph-empty').classList.toggle('hidden', nextNodes.length > 0);
+      forceGraph.setData(graphData);
+      updateLiveHud(nextNodes.length, eCount, addedNodeIds.length);
+      if (addedNodeIds.length || addedEdgeIds.length) {
+        forceGraph.notifyAdded(addedNodeIds, addedEdgeIds);
+        if (addedNodeIds.length) {
+          toast('+' + addedNodeIds.length + ' node' + (addedNodeIds.length === 1 ? '' : 's') + ' added to graph');
+        }
+      }
+      renderProjectFilter();
+      applyGraphFilter();
+      renderLibrary();
+      if (selectedNodeId && !nodeById.has(selectedNodeId)) {
+        selectedNodeId = null;
+        renderSidebar();
+      }
+    } catch (err) {
+      if (!quiet) toast(`Error: ${err && err.message ? err.message : 'failed to load graph'}`, true);
+      throw err;
+    } finally {
+      if (graphLoadSeq === seq) graphInFlightGraph = null;
+    }
+  }
+
+  /* ---------- server layout (binary MHL1 fast path + JSON fallback) ---------- */
+  let lastLayoutHash = undefined;
+
+  async function fetchLayoutPayload() {
+    const hashQ = (lastLayoutHash !== undefined && lastLayoutHash !== null)
+      ? '?hash=' + encodeURIComponent(lastLayoutHash)
+      : '';
+    if (!layoutBinUnsupported) {
+      try {
+        const res = await fetch(apiUrl('/api/layout.bin' + hashQ));
+        if (res.status === 404 || res.status === 501) {
+          layoutBinUnsupported = true;
+        } else if (res.status === 304) {
+          return { unchanged: true };
+        } else if (res.ok) {
+          const buf = await res.arrayBuffer();
+          if (buf.byteLength >= 4) {
+            const u8 = new Uint8Array(buf);
+            if (u8[0] === 0x4d && u8[1] === 0x48 && u8[2] === 0x4c && u8[3] === 0x31) {
+              const decoded = decodeLayoutBin(buf);
+              if (decoded) return decoded;
+            } else {
+              const txt = _td ? _td.decode(buf).trim() : '';
+              if (txt.startsWith('{')) return JSON.parse(txt);
+            }
+          }
+        }
+      } catch {
+        // Fall through to JSON /api/layout
+      }
+    }
+    const res = await fetch(apiUrl('/api/layout' + hashQ));
+    if (res.status === 304) return { unchanged: true };
+    if (!res.ok) return null;
+    return res.json();
+  }
 
   async function loadLayout() {
+    if (layoutInFlightGraph === selectedGraph) return;
+    const reqGraph = selectedGraph;
+    const seq = ++layoutLoadSeq;
+    layoutInFlightGraph = reqGraph;
     try {
-      const reqGraph = selectedGraph;
-      const res = await fetch(apiUrl('/api/layout'));
-      if (!res.ok) return;
-      const data = await res.json();
-      if (reqGraph !== selectedGraph) return; // graph switched mid-flight
+      const data = await fetchLayoutPayload();
+      if (!data || reqGraph !== selectedGraph || seq !== layoutLoadSeq) return;
+      if (data.unchanged) return;
       const hash = data.hash || null;
-      if (hash === lastLayoutHash) return; // same map: keep the browser's positions
+      if (hash && hash === lastLayoutHash) return;
       lastLayoutHash = hash;
       if (data.status === 'ready') forceGraph.setServerLayout(data);
-    } catch {}
+    } catch {
+      // keep existing coordinates on transient layout error
+    } finally {
+      if (layoutLoadSeq === seq) layoutInFlightGraph = null;
+    }
   }
 
   function visibleTypes() {
@@ -305,30 +648,71 @@
 
   /* ---------- project filter (galaxy membership, undirected BFS) ---------- */
   let projectFilterId = '';
-  // Keep the membership set per graph snapshot so refreshes don't recompute.
   let lastMembershipKey = '';
 
   function projectMembers(pid) {
     const nodes = graphData.nodes || [], edges = graphData.edges || [];
-    const key = `${pid}|${nodes.length}|${edges.length}`;
+    const eLen = graphData._bin ? graphData._bin.E : edges.length;
+    const key = `${pid}|${graphRev || 0}|${nodes.length}|${eLen}`;
     if (key === lastMembershipKey && window.__memhubMembers) return window.__memhubMembers;
-    // containment edges only: "related" links between projects would flood
-    // the BFS across every galaxy in the store.
-    const STRUCTURAL = new Set(['contains', 'defines', 'used-in']);
-    const adj = new Map();
-    for (const e of edges) {
-      if (!STRUCTURAL.has(e.type)) continue;
-      const s = e.source, t = e.target;
-      if (!adj.has(s)) adj.set(s, new Set());
-      if (!adj.has(t)) adj.set(t, new Set());
-      adj.get(s).add(t); adj.get(t).add(s);
-    }
+
     const seen = new Set([pid]);
-    const frontier = [pid];
-    while (frontier.length) {
-      const cur = frontier.pop();
-      for (const nb of adj.get(cur) || []) {
-        if (!seen.has(nb)) { seen.add(nb); frontier.push(nb); }
+    if (graphData._bin) {
+      const b = graphData._bin;
+      const N = nodes.length;
+      let pidIdx = -1;
+      for (let i = 0; i < N; i++) {
+        if (nodes[i].id === pid) { pidIdx = i; break; }
+      }
+      if (pidIdx >= 0) {
+        const adj = new Array(N);
+        for (let i = 0; i < N; i++) adj[i] = [];
+        const es = b.edgeSrc, et = b.edgeTgt, ety = b.edgeType;
+        // Binary edgeType: 1 = contains, 2 = defines, 3 = used-in
+        for (let i = 0; i < b.E; i++) {
+          const kind = ety[i];
+          if (kind !== 1 && kind !== 2 && kind !== 3) continue;
+          const s = es[i], t = et[i];
+          if (s < N && t < N) { adj[s].push(t); adj[t].push(s); }
+        }
+        const vis = new Uint8Array(N);
+        vis[pidIdx] = 1;
+        const queue = [pidIdx];
+        let head = 0;
+        while (head < queue.length) {
+          const cur = queue[head++];
+          const nbs = adj[cur];
+          for (let k = 0; k < nbs.length; k++) {
+            const nb = nbs[k];
+            if (!vis[nb]) {
+              vis[nb] = 1;
+              seen.add(nodes[nb].id);
+              queue.push(nb);
+            }
+          }
+        }
+      }
+    } else {
+      const STRUCTURAL = new Set(['contains', 'defines', 'used-in']);
+      const adj = new Map();
+      for (let i = 0; i < edges.length; i++) {
+        const e = edges[i];
+        if (!STRUCTURAL.has(e.type)) continue;
+        const s = e.source, t = e.target;
+        if (!adj.has(s)) adj.set(s, []);
+        if (!adj.has(t)) adj.set(t, []);
+        adj.get(s).push(t);
+        adj.get(t).push(s);
+      }
+      const frontier = [pid];
+      let head = 0;
+      while (head < frontier.length) {
+        const cur = frontier[head++];
+        const nbs = adj.get(cur) || [];
+        for (let k = 0; k < nbs.length; k++) {
+          const nb = nbs[k];
+          if (!seen.has(nb)) { seen.add(nb); frontier.push(nb); }
+        }
       }
     }
     window.__memhubMembers = seen;
@@ -356,12 +740,13 @@
     const reqGraph = selectedGraph;
     selectedNodeId = id;
     if (id) pushRecent(id);
-    updateLibraryActive(); // keep the library column's active row in sync without rebuilding DOM
+    updateLibraryActive();
     location.hash = id ? '#' + encodeURIComponent(id) : '';
     if (id) {
       try {
         const detail = await api(`/api/node/${encodeURIComponent(id)}`);
-        if (selectedNodeId !== id || reqGraph !== selectedGraph) return; // a later selection or graph switch won the race
+        if (selectedNodeId !== id || reqGraph !== selectedGraph) return;
+        lastSidebarRev = graphRev;
         renderSidebar(detail);
       } catch {
         if (selectedNodeId !== id || reqGraph !== selectedGraph) return;
@@ -369,6 +754,7 @@
         renderSidebar();
       }
     } else {
+      lastSidebarRev = null;
       renderSidebar();
     }
     forceGraph.select(id);
@@ -379,7 +765,7 @@
     const sel = $('project-filter');
     if (!sel) return;
     const projects = (graphData.nodes || []).filter((n) => n.type === 'project')
-      .sort((a, b) => a.label.localeCompare(b.label));
+      .sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
     const current = sel.value;
     sel.innerHTML = '<option value="">All projects</option>' +
       projects.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('');
@@ -387,19 +773,18 @@
   }
 
   /* ---------- library column: nodes grouped by project galaxy ---------- */
-  // "What is stored on each node": desc meta wins, else first meta pair, else
-  // attached-note count (graphData.notes already carries every note).
   function storedSummary(n, noteCount) {
     if (n.meta && typeof n.meta.desc === 'string' && n.meta.desc.trim()) return n.meta.desc.trim();
     if (n.meta && Object.keys(n.meta).length) {
       const [k, v] = Object.entries(n.meta)[0];
       return `${k}: ${String(v).slice(0, 42)}`;
     }
-    if (noteCount) return `${noteCount} note${noteCount === 1 ? '' : 's'} stored`;
+    const nc = noteCount || n._noteCount || 0;
+    if (nc) return `${nc} note${nc === 1 ? '' : 's'} stored`;
     return n.type === 'project' ? 'Galaxy core - no context yet' : 'No stored context yet';
   }
 
-  let libOpenSet = null; // null = all open
+  let libOpenSet = null;
   let libQuery = '';
   let libTimer = null;
   let libEventsBound = false;
@@ -407,33 +792,66 @@
   function computeLibraryGroups() {
     const nodes = graphData.nodes || [];
     const edges = graphData.edges || [];
-    const key = `${graphRev || 0}|${nodes.length}|${edges.length}`;
+    const eLen = graphData._bin ? graphData._bin.E : edges.length;
+    const key = `${graphRev || 0}|${nodes.length}|${eLen}`;
     if (libGroupsCache && libGroupsCache.key === key) return libGroupsCache;
 
     const noteCount = {};
-    for (const n of graphData.notes || []) {
-      if (n.parent) noteCount[n.parent] = (noteCount[n.parent] || 0) + 1;
+    if (graphData._bin) {
+      for (let i = 0; i < nodes.length; i++) {
+        if (nodes[i]._noteCount) noteCount[nodes[i].id] = nodes[i]._noteCount;
+      }
+    } else {
+      for (const n of graphData.notes || []) {
+        if (n.parent) noteCount[n.parent] = (noteCount[n.parent] || 0) + 1;
+      }
     }
-    // first project wins membership (mirrors layout.js galaxy rule)
+
     const projectIds = [];
     const projectSet = new Set();
-    for (const n of nodes) {
-      if (n.type === 'project') { projectIds.push(n.id); projectSet.add(n.id); }
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i].type === 'project') { projectIds.push(nodes[i].id); projectSet.add(nodes[i].id); }
     }
-    const memberOf = new Map();
-    for (const e of edges) {
-      if (projectSet.has(e.source) && !projectSet.has(e.target) && !memberOf.has(e.target)) memberOf.set(e.target, e.source);
-      else if (projectSet.has(e.target) && !projectSet.has(e.source) && !memberOf.has(e.source)) memberOf.set(e.source, e.target);
-    }
+
     const byProject = new Map(projectIds.map((id) => [id, []]));
     const orphans = [];
-    for (const n of nodes) {
-      if (n.type === 'project') continue;
-      let p = memberOf.get(n.id);
-      // codegraph symbols carry meta.project (they link to their file, not the project)
-      if (!p && n.meta && typeof n.meta.project === 'string' && projectSet.has(n.meta.project)) p = n.meta.project;
-      (p && byProject.has(p) ? byProject.get(p) : orphans).push(n);
+
+    if (graphData._bin) {
+      const b = graphData._bin;
+      const memberProj = new Int32Array(nodes.length).fill(-1);
+      for (let i = 0; i < nodes.length; i++) {
+        const pi = nodes[i]._projIdx;
+        if (pi >= 0 && pi < nodes.length && nodes[pi].type === 'project') memberProj[i] = pi;
+      }
+      for (let i = 0; i < b.E; i++) {
+        const s = b.edgeSrc[i], t = b.edgeTgt[i];
+        if (s >= nodes.length || t >= nodes.length) continue;
+        if (nodes[s].type === 'project' && nodes[t].type !== 'project' && memberProj[t] < 0) memberProj[t] = s;
+        else if (nodes[t].type === 'project' && nodes[s].type !== 'project' && memberProj[s] < 0) memberProj[s] = t;
+      }
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (n.type === 'project') continue;
+        const pi = memberProj[i];
+        if (pi >= 0 && byProject.has(nodes[pi].id)) byProject.get(nodes[pi].id).push(n);
+        else orphans.push(n);
+      }
+    } else {
+      const memberOf = new Map();
+      for (let i = 0; i < edges.length; i++) {
+        const e = edges[i];
+        if (projectSet.has(e.source) && !projectSet.has(e.target) && !memberOf.has(e.target)) memberOf.set(e.target, e.source);
+        else if (projectSet.has(e.target) && !projectSet.has(e.source) && !memberOf.has(e.source)) memberOf.set(e.source, e.target);
+      }
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (n.type === 'project') continue;
+        let p = memberOf.get(n.id);
+        if (!p && n.meta && typeof n.meta.project === 'string' && projectSet.has(n.meta.project)) p = n.meta.project;
+        (p && byProject.has(p) ? byProject.get(p) : orphans).push(n);
+      }
     }
+
     const groups = projectIds
       .map((pid) => ({ node: nodeById.get(pid) || nodes.find((n) => n.id === pid), members: byProject.get(pid) }))
       .filter((g) => g.node);
@@ -443,6 +861,13 @@
   }
 
   function renderLibrary() {
+    const lib = $('library');
+    if (lib && lib.classList.contains('collapsed')) {
+      libraryDirty = true;
+      return;
+    }
+    libraryDirty = false;
+
     const body = $('library-body');
     if (!body) return;
     if (!libEventsBound) {
@@ -474,9 +899,8 @@
     const { groups, noteCount } = computeLibraryGroups();
     const matches = (n) => {
       if (!q) return true;
-      return String(n.label).toLowerCase().includes(q) ||
-        String(n.type).toLowerCase().includes(q) ||
-        storedSummary(n, noteCount[n.id] || 0).toLowerCase().includes(q);
+      if (n._search && n._search.includes(q)) return true;
+      return storedSummary(n, noteCount[n.id] || 0).toLowerCase().includes(q);
     };
     const row = (n) => {
       const nc = noteCount[n.id] || 0;
@@ -485,9 +909,6 @@
         <span class="lib-txt"><span class="lib-label">${esc(n.label)}</span><span class="lib-sub">${esc(storedSummary(n, nc))}</span></span>
       </div>`;
     };
-    // 10k library rows block the first paint; render a bounded window and keep
-    // the real counts in the group badges. Search raises the cap so filtering
-    // still finds anything.
     const CAP = q ? 400 : 1200;
     let emitted = 0;
     let totalMatches = 0;
@@ -538,7 +959,7 @@
 
   function pushRecent(id) {
     recents = [id, ...recents.filter((x) => x !== id)].slice(0, 7);
-    localStorage.setItem('memhub-recents', JSON.stringify(recents));
+    try { localStorage.setItem('memhub-recents', JSON.stringify(recents)); } catch {}
     renderRecents();
   }
 
@@ -562,7 +983,7 @@
     const body = $('sidebar-body');
     if (!selectedNodeId) {
       if (!sidebarPin) {
-        sb.classList.remove('open'); // nothing selected, not pinned: slide out
+        sb.classList.remove('open');
         return;
       }
       sb.classList.add('open');
@@ -570,7 +991,7 @@
       return;
     }
     sb.classList.add('open');
-    if (!detail) return; // bare call: keep existing content
+    if (!detail) return;
     body.dataset.id = detail.node.id;
     const { node, edges, neighbors, notes } = detail;
     const metaRows = Object.entries(node.meta || {})
@@ -591,14 +1012,15 @@
           </div>
         </div>`)
       .join('') || '<p style="color:var(--muted);font-size:12px">No notes attached.</p>';
-    const savedModel = localStorage.getItem('memhub-model') || '';
+    let savedModel = '';
+    try { savedModel = localStorage.getItem('memhub-model') || ''; } catch {}
     const origin = detail.origin || {};
     const originChips = (origin.models || [])
       .map((m) => `<span class="chip origin">${esc(m.model)}<b>${m.notes}</b></span>`)
       .join('');
     const originSessions = (origin.sessions || [])
       .filter((s) => s.notes > 0)
-      .map((s) => `<div class="origin-session"><span class="chip">${esc(s.agent || s.model || s.id)}</span><span class="origin-meta">${relDate(s.startedAt || s.id)} · ${s.notes} note${s.notes === 1 ? '' : 's'}</span></div>`)
+      .map((s) => `<div class="origin-session"><span class="chip">${esc(s.agent || s.model || s.id)}</span><span class="origin-meta">${relDate(s.startedAt || s.id)} &middot; ${s.notes} note${s.notes === 1 ? '' : 's'}</span></div>`)
       .join('');
     const originSection = (originChips || originSessions)
       ? `<section><h3>Origin</h3>${originChips ? `<div class="origin-models">${originChips}</div>` : ''}${originSessions || ''}</section>` : '';
@@ -639,7 +1061,7 @@
       const text = $('note-text').value.trim();
       if (!text) return toast('Note text is empty', true);
       const model = $('note-model').value.trim() || 'unknown';
-      localStorage.setItem('memhub-model', model);
+      try { localStorage.setItem('memhub-model', model); } catch {}
       await api('/api/notes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -677,7 +1099,7 @@
       const box = $('search-results');
       if (q.length < 2) { box.classList.add('hidden'); return; }
       const { results } = await api(`/api/search?q=${encodeURIComponent(q)}&limit=10`);
-      if (reqGraph !== selectedGraph) return; // graph switched while searching
+      if (reqGraph !== selectedGraph) return;
       box.innerHTML = results.length
         ? results.map((r) => `<div class="row" data-id="${esc(r.id)}"><span>${esc(r.label)}</span><span style="font-size:10px;color:var(--muted)">${esc(r.type)}</span><span class="score">${r.score}</span></div>`).join('')
         : '<div class="row" style="color:var(--muted)">No matches</div>';
@@ -688,9 +1110,9 @@
   }
 
   /* ---------- modals ---------- */
-  function openModal(html) {
+  function openModal(html, wide) {
     const ov = $('modal-overlay');
-    ov.innerHTML = `<div class="modal">${html}</div>`;
+    ov.innerHTML = `<div class="modal${wide ? ' modal-wide' : ''}" role="dialog" aria-modal="true">${html}</div>`;
     ov.classList.remove('hidden');
     return ov.querySelector('.modal');
   }
@@ -742,22 +1164,20 @@
     });
   }
 
-  // Token-savings dashboard: total ledger + per-agent + per-session rollups,
-  // the numbers behind the topbar savings bar (GET /api/tokens, populated by
-  // budgeted recall). Agents come from the MEMHUB_AGENT env stamped into each
-  // harness's MCP config (install.ps1) or an explicit `agent` recall arg.
   async function modalDashboard() {
     const t = await api('/api/tokens');
-    const all = (t.all && typeof t.all === 'object') ? t.all : { calls: 0, used: 0, saved: 0 };
+    const summary = extractTokenSummary(t);
+    const { all, recall, terminal, bySource, byGraph } = summary;
     const total = all.saved + all.used;
     const pct = total > 0 ? Math.round((all.saved / total) * 100) : 0;
+
     const boxes = [
-      ['tokens saved', fmtTok(all.saved)],
-      ['tokens spent', fmtTok(all.used)],
-      ['recall calls', String(all.calls)],
-      ['saved', pct + '%'],
-      ['agents', String(Object.keys(t.agents || {}).length)],
-      ['sessions', String(Object.keys(t.sessions || {}).length)],
+      ['Global Tokens Saved', fmtTok(all.saved)],
+      ['Tokens Used', fmtTok(all.used)],
+      ['Total Calls', String(all.calls)],
+      ['Saved %', pct + '%'],
+      ['Recall Saved', fmtTok(recall.saved)],
+      ['Terminal Saved', fmtTok(terminal.saved)],
     ].map(([lbl, n]) => `<div class="stat-box"><div class="num">${esc(n)}</div><div class="lbl">${lbl}</div></div>`).join('');
 
     const svbar = (used, saved) => {
@@ -767,10 +1187,53 @@
     };
     const fmtPct = (used, saved) => {
       const tot = used + saved;
-      return tot > 0 ? Math.round((saved / tot) * 100) + '%' : '—';
+      return tot > 0 ? Math.round((saved / tot) * 100) + '%' : '\u2014';
     };
 
-    // group sessions under their agent; agent totals get a saved/spent bar
+    const sourceItems = bySource.length
+      ? bySource
+      : [
+          { key: 'recall', ...recall },
+          { key: 'terminal', ...terminal },
+        ];
+    const sourceLabel = (k) => {
+      const low = String(k).toLowerCase();
+      if (low.includes('recall') || low === 'graph' || low === 'knowledgegraph') return 'Knowledge Graph Recall';
+      if (low.includes('term') || low.includes('compact')) return 'Terminal Compaction';
+      return k;
+    };
+    const sourceCards = `
+      <div class="dash-section-title">Savings by Source</div>
+      <div class="token-source-grid">
+        ${sourceItems.map((s) => `
+          <div class="token-source-card">
+            <div class="token-source-head">
+              <span class="token-source-name">${esc(sourceLabel(s.key))}</span>
+              <span class="token-source-pct">${fmtTok(s.saved)} saved (${fmtPct(s.used, s.saved)})</span>
+            </div>
+            <div class="token-source-meta">${s.calls} calls &middot; ${fmtTok(s.used)} used</div>
+            ${svbar(s.used, s.saved)}
+          </div>`).join('')}
+      </div>`;
+
+    const graphSection = byGraph.length ? `
+      <div class="dash-section-title">Savings by Project / Graph</div>
+      <table class="data">
+        <thead><tr><th>Project / Graph</th><th class="num">calls</th><th class="num">recall saved</th><th class="num">terminal saved</th><th class="num">total saved</th><th class="num">used</th><th class="num">saved %</th></tr></thead>
+        <tbody>
+          ${byGraph.map((g) => `
+            <tr>
+              <td>${esc(g.name)}</td>
+              <td class="num">${g.calls}</td>
+              <td class="num">${fmtTok(g.recallSaved)}</td>
+              <td class="num">${fmtTok(g.terminalSaved)}</td>
+              <td class="num"><b>${fmtTok(g.saved)}</b></td>
+              <td class="num">${fmtTok(g.used)}</td>
+              <td class="num">${fmtPct(g.used, g.saved)}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>` : '';
+
     const byAgent = t.agents && Object.keys(t.agents).length
       ? Object.entries(t.agents)
       : [['unlabeled', { calls: all.calls, used: all.used, saved: all.saved, sessions: Object.keys(t.sessions || {}).length }]];
@@ -787,18 +1250,21 @@
         .map(([k, v]) => `<tr${k === mine ? ' class="clickable"' : ''}><td>${esc(k)}${k === mine ? ' (this tab)' : ''}</td><td class="num">${v.calls}</td><td class="num">${fmtTok(v.used)}</td><td class="num">${fmtTok(v.saved)}</td><td class="num">${fmtPct(v.used, v.saved)}</td><td>${relDate(v.lastAt)}</td></tr>`)
         .join('') || '<tr><td colspan="6" style="color:var(--muted)">no calls recorded</td></tr>';
       return `<div class="agent-group">
-        <div class="agent-head"><span class="agent-name">${esc(ag)}</span><span class="agent-tot">${a.sessions} session${a.sessions === 1 ? '' : 's'} · ${a.calls} calls · ${fmtTok(a.used)} spent · <b>${fmtTok(a.saved)} saved (${fmtPct(a.used, a.saved)})</b></span></div>
+        <div class="agent-head"><span class="agent-name">${esc(ag)}</span><span class="agent-tot">${a.sessions} session${a.sessions === 1 ? '' : 's'} &middot; ${a.calls} calls &middot; ${fmtTok(a.used)} spent &middot; <b>${fmtTok(a.saved)} saved (${fmtPct(a.used, a.saved)})</b></span></div>
         ${svbar(a.used, a.saved)}
         <table class="data"><thead><tr><th>Session</th><th class="num">calls</th><th class="num">used</th><th class="num">saved</th><th class="num">saved %</th><th>last use</th></tr></thead><tbody>${rows}</tbody></table>
       </div>`;
     }).join('');
 
     openModal(`
-      <h2>Token savings dashboard</h2>
+      <h2>Global Token Savings Dashboard</h2>
       <div class="stats-grid">${boxes}</div>
       ${svbar(all.used, all.saved)}
-      <p style="font-size:12px;color:var(--muted);margin:6px 0 12px">Every budgeted recall compares what the full-fat context would have cost vs what actually shipped. Estimates at ~4 chars/token. Agents come from each harness's <code>MEMHUB_AGENT</code> env (install.ps1) or an explicit <code>agent</code> recall arg; sessions without one group under <b>unlabeled</b>.</p>
-      ${groups}`);
+      <p style="font-size:12px;color:var(--muted);margin:6px 0 12px">Aggregated token savings across Knowledge Graph Recall and Terminal Compaction across all projects (${Object.keys(t.agents || {}).length} agents &middot; ${Object.keys(t.sessions || {}).length} sessions).</p>
+      ${sourceCards}
+      ${graphSection}
+      <div class="dash-section-title">By Agent &amp; Session</div>
+      ${groups}`, true);
   }
 
   async function modalStats() {
@@ -828,7 +1294,7 @@
   function updateLiveHud(nCount, eCount, addedCount) {
     const el = $('live-status');
     if (!el) return;
-    el.textContent = nCount + ' nodes · ' + eCount + ' links';
+    el.textContent = nCount + ' nodes \u00b7 ' + eCount + ' links';
     if (addedCount > 0) {
       el.classList.add('pulse');
       clearTimeout(el._pt);
@@ -931,13 +1397,18 @@
     const mpb = $('menu-pop-btn');
     if (mpb) mpb.addEventListener('click', (e) => { e.stopPropagation(); toggleMenuPop(); });
     const tb = $('token-bar');
-    if (tb) tb.addEventListener('click', () => { toggleMenuPop(false); modalDashboard(); });
+    if (tb) bindRow(tb, () => { toggleMenuPop(false); modalDashboard(); });
+
+    const setLibraryCollapsed = (gone) => {
+      $('library-collapse').textContent = gone ? '\u00AB' : '\u00BB';
+      try { localStorage.setItem('memhub-library', gone ? 'hidden' : 'open'); } catch {}
+      if (!gone && libraryDirty) renderLibrary();
+    };
     const lob = $('library-open-btn');
     if (lob) lob.addEventListener('click', () => {
       const lib = $('library');
       const gone = lib.classList.toggle('collapsed');
-      $('library-collapse').textContent = gone ? '«' : '»';
-      localStorage.setItem('memhub-library', gone ? 'hidden' : 'open');
+      setLibraryCollapsed(gone);
     });
 
     $('search-input').addEventListener('input', onSearchInput);
@@ -968,13 +1439,14 @@
     $('library-collapse').addEventListener('click', () => {
       const lib = $('library');
       const gone = lib.classList.toggle('collapsed');
-      $('library-collapse').textContent = gone ? '\u00AB' : '\u00BB';
-      localStorage.setItem('memhub-library', gone ? 'hidden' : 'open');
+      setLibraryCollapsed(gone);
     });
-    if (localStorage.getItem('memhub-library') === 'hidden') {
-      $('library').classList.add('collapsed');
-      $('library-collapse').textContent = '\u00AB';
-    }
+    try {
+      if (localStorage.getItem('memhub-library') === 'hidden') {
+        $('library').classList.add('collapsed');
+        $('library-collapse').textContent = '\u00AB';
+      }
+    } catch {}
     $('stats-btn').addEventListener('click', () => { toggleMenuPop(false); modalStats(); });
     $('log-btn').addEventListener('click', () => { toggleMenuPop(false); modalLog(); });
     $('backup-btn').addEventListener('click', async () => {
@@ -985,7 +1457,7 @@
     $('sidebar-toggle').addEventListener('click', () => {
       sidebarPin = !sidebarPin;
       $('sidebar-toggle').title = sidebarPin ? 'Unpin panel' : 'Pin panel open';
-      renderSidebar(); // open/close decided by pin + selection
+      renderSidebar();
     });
     $('sidebar-close').addEventListener('click', () => selectNode(null));
 
@@ -993,7 +1465,7 @@
       if (e.key === 'Escape') {
         const hadModal = !$('modal-overlay').classList.contains('hidden');
         closeModal();
-        if (!hadModal) selectNode(null); // close the popup panel
+        if (!hadModal) selectNode(null);
       }
       const ae = document.activeElement;
       if (e.key === '/' && !(ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName))) {
@@ -1006,29 +1478,22 @@
       }
     });
 
-    // Graph list loads first: every later /api call carries ?graph=<selected>.
     loadGraphs().then(() => {
       pollHealth();
       setInterval(pollHealth, 15000);
-      // Layout before graph: one render at final coordinates, no reheat.
       loadLayout().catch(() => {}).then(() => loadGraph()).then(() => {
-        renderRecents(); // label the persisted ids now that graphData is loaded
+        renderRecents();
         const hid = location.hash.slice(1);
         if (hid) selectNode(decodeURIComponent(hid));
       }).catch(() => {
-        // initial load failed (truncated stream, server restarting): retry soon
-        // instead of leaving a blank graph forever
         setTimeout(() => loadGraph(true).catch(() => {}), 2000);
       });
-      // ready layout replaces the random seed; hash change = fresh map
       setInterval(() => { if (!document.hidden) loadLayout(); }, 30000);
-      // token-savings bar: server ledger populated by budgeted recall calls
       pollTokens();
       setInterval(() => { if (!document.hidden) pollTokens(); }, 5000);
     });
 
     document.addEventListener('visibilitychange', () => {
-      // Background tabs do no polling or render work; refresh once when back.
       if (document.hidden) return;
       pollHealth();
       pollTokens();
@@ -1037,28 +1502,37 @@
       loadGraph(true).catch(() => {});
     });
 
+    let pollSidebarInFlight = false;
     setInterval(async () => {
-      if (document.hidden) return;
+      if (document.hidden || pollSidebarInFlight) return;
+      pollSidebarInFlight = true;
       try {
         await loadGraph(true);
         const id = selectedNodeId;
         if (!id) return;
+        if (graphRev != null && graphRev === lastSidebarRev) return;
         const sidebar = $('sidebar');
-        if (!sidebar.classList.contains('open')) return; // panel closed: leave closed
-        if (sidebar.contains(document.activeElement)) return; // any input focused: don't wipe typing
+        if (!sidebar.classList.contains('open')) return;
+        if (sidebar.contains(document.activeElement)) return;
         const ta = $('note-text');
-        if (ta && ta.value.trim()) return;                    // typed but blurred: same
+        if (ta && ta.value.trim()) return;
         const res = await fetch(apiUrl(`/api/node/${encodeURIComponent(id)}`));
         if (!res.ok) return;
         const detail = await res.json();
         if (selectedNodeId !== id) return;
+        lastSidebarRev = graphRev;
         renderSidebar(detail);
-      } catch {}
+      } catch {
+        // ignore transient poll failures
+      } finally {
+        pollSidebarInFlight = false;
+      }
     }, 2500);
   }
 
   async function pollHealth() {
-    if (document.hidden) return;
+    if (document.hidden || healthInFlight) return;
+    healthInFlight = true;
     try {
       await fetch(apiUrl('/api/health'));
       $('conn-dot').className = 'dot on';
@@ -1066,12 +1540,11 @@
     } catch {
       $('conn-dot').className = 'dot off';
       $('conn-dot').title = 'offline';
+    } finally {
+      healthInFlight = false;
     }
   }
 
-  // --- token savings bar ---
-  // Session key rides in sessionStorage so each browser tab is its own bar
-  // bucket; agent sessions (MCP/HTTP recall `session`) form their own groups.
   function sessionKey() {
     let k = null;
     try {
@@ -1092,35 +1565,42 @@
   }
 
   async function pollTokens() {
-    if (document.hidden) return;
+    if (document.hidden || tokensInFlight) return;
+    tokensInFlight = true;
     try {
       const r = await fetch(apiUrl('/api/tokens'));
       if (!r.ok) return;
       const t = await r.json();
       const key = sessionKey();
       const mine = (t.sessions && t.sessions[key]) || { calls: 0, used: 0, saved: 0 };
-      const all = (t.all && typeof t.all === 'object' && t.all.calls != null) ? t.all : { calls: 0, used: 0, saved: 0 };
+      const { all, recall, terminal } = extractTokenSummary(t);
       const sessions = Object.keys((t && t.sessions) || {}).length - (mine.calls ? 1 : 0);
-      const src = mine.calls > 0 ? mine : all;
-      const total = src.saved + src.used;
-      const pct = total > 0 ? Math.round((src.saved / total) * 100) : 0;
+      const total = all.saved + all.used;
+      const pct = total > 0 ? Math.round((all.saved / total) * 100) : 0;
+
       $('token-bar-fill').style.width = pct + '%';
       const label = total > 0
-        ? fmtTok(src.saved) + ' tok saved (' + pct + '%)'
+        ? fmtTok(all.saved) + ' tok saved (' + pct + '%)'
         : '0 tok saved';
       $('token-bar-label').textContent = label;
+
       const tips = Object.entries(t.sessions || {})
         .sort((a, b) => b[1].saved - a[1].saved)
         .slice(0, 5)
-        .map(([k, v]) => `${k}: ${fmtTok(v.saved)} saved / ${fmtTok(v.used)} spent (${v.calls} recalls)`);
+        .map(([k, v]) => `${k}: ${fmtTok(v.saved)} saved / ${fmtTok(v.used)} spent (${v.calls} calls)`);
       $('token-bar').title =
-        `memHub token ledger (${all.calls} budgeted recalls, ${fmtTok(all.saved)} tokens saved overall)\n` +
-        (tips.length ? tips.join('\n') : 'no budgeted recall calls yet');
-      $('token-bar-label').dataset.sessions = String(sessions);
-    } catch { /* server down: bar keeps last value */ }
+        `Global Token Savings: ${fmtTok(all.saved)} saved / ${fmtTok(all.used)} used (${pct}%, ${all.calls} calls)\n` +
+        `Recall: ${fmtTok(recall.saved)} saved (${recall.calls} calls) \u00b7 Terminal: ${fmtTok(terminal.saved)} saved (${terminal.calls} calls)\n` +
+        (tips.length ? tips.join('\n') : 'no savings recorded yet');
+      if (sessions > 0) $('token-bar-label').dataset.sessions = String(sessions);
+      else delete $('token-bar-label').dataset.sessions;
+    } catch {
+      // server down: bar keeps last value
+    } finally {
+      tokensInFlight = false;
+    }
   }
 
-  // boot.js injects this file after DOMContentLoaded may already have fired.
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
 })();

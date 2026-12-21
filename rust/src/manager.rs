@@ -19,12 +19,18 @@ pub struct CumulativeCache {
     store: Arc<RwLock<GraphStore>>,
 }
 
+struct CumCountsCache {
+    deps: Vec<(String, u64)>,
+    counts: (usize, usize, usize),
+}
+
 pub struct Manager {
     pub data_dir: PathBuf,
     pub registry: RwLock<RegistryFile>,
     pub default_key: String,
     stores: RwLock<HashMap<String, Arc<RwLock<GraphStore>>>>,
     cum: RwLock<Option<CumulativeCache>>,
+    cum_counts: RwLock<Option<CumCountsCache>>,
     json_export_secs: u64,
 }
 
@@ -42,6 +48,7 @@ impl Manager {
             default_key,
             stores: RwLock::new(HashMap::new()),
             cum: RwLock::new(None),
+            cum_counts: RwLock::new(None),
             json_export_secs: std::env::var("MEMHUB_JSON_EXPORT_SECS")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -283,11 +290,15 @@ impl Manager {
             .read()
             .map(|r| r.data.graphs.keys().cloned().collect())
             .unwrap_or_default();
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(keys.len());
+        let mut deps = Vec::with_capacity(keys.len());
+        let mut non_empty: Vec<(Arc<RwLock<GraphStore>>, (usize, usize, usize))> = Vec::new();
         for key in keys {
             if let Ok(s) = self.open(&key) {
                 if let Ok(g) = s.read() {
-                    let (nodes, edges, notes) = g.counts();
+                    let counts = g.counts();
+                    let (nodes, edges, notes) = counts;
+                    deps.push((g.key.clone(), g.rev));
                     out.push(json!({
                         "key": g.key,
                         "name": g.name,
@@ -296,6 +307,9 @@ impl Manager {
                         "notes": notes,
                         "isDefault": g.key == self.default_key,
                     }));
+                    if nodes > 0 || edges > 0 || notes > 0 {
+                        non_empty.push((s.clone(), counts));
+                    }
                 }
             }
         }
@@ -304,22 +318,52 @@ impl Manager {
                 .and_then(|v| v.as_str())
                 .cmp(&b.get("name").and_then(|v| v.as_str()))
         });
-        let cum = self
-            .cumulative()
+        let cached = self
+            .cum_counts
+            .read()
             .ok()
-            .and_then(|s| s.read().ok().map(|g| g.counts()))
-            .unwrap_or((0, 0, 0));
+            .and_then(|c| c.as_ref().filter(|cc| cc.deps == deps).map(|cc| cc.counts));
+        let (cum_nodes, cum_edges, cum_notes) = if let Some(counts) = cached {
+            counts
+        } else {
+            let counts = match non_empty.len() {
+                0 => (0, 0, 0),
+                1 => non_empty[0].1,
+                _ => {
+                    let guards: Vec<_> = non_empty.iter().filter_map(|(s, _)| s.read().ok()).collect();
+                    let mut node_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                    let mut edge_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                    let mut note_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                    for g in &guards {
+                        for id in g.data.nodes.keys() {
+                            node_ids.insert(id.as_str());
+                        }
+                        for e in &g.data.edges {
+                            edge_ids.insert(e.id.as_str());
+                        }
+                        for id in g.data.notes.keys() {
+                            note_ids.insert(id.as_str());
+                        }
+                    }
+                    (node_ids.len(), edge_ids.len(), note_ids.len())
+                }
+            };
+            if let Ok(mut c) = self.cum_counts.write() {
+                *c = Some(CumCountsCache { deps, counts });
+            }
+            counts
+        };
         json!({
             "graphs": out,
             "default": self.default_key,
-            "cumulative": { "key": CUMULATIVE_KEY, "name": "All projects", "nodes": cum.0, "edges": cum.1, "notes": cum.2 }
+            "cumulative": { "key": CUMULATIVE_KEY, "name": "All projects", "nodes": cum_nodes, "edges": cum_edges, "notes": cum_notes }
         })
     }
 
     pub fn flush(&self, key: &str, force_json: bool) {
         let Ok(store) = self.open(key) else { return };
         let Ok(mut s) = store.write() else { return };
-        if s.dirty || force_json {
+        if s.dirty || s.json_dirty || force_json {
             self.save(&mut s, force_json);
         }
     }
@@ -332,7 +376,10 @@ impl Manager {
             .unwrap_or_default();
         for arc in stores {
             if let Ok(mut s) = arc.write() {
-                if s.dirty {
+                if s.dirty
+                    || (s.json_dirty
+                        && s.last_json_save.elapsed() >= Duration::from_secs(self.json_export_secs))
+                {
                     self.save(&mut s, false);
                 }
             }
@@ -342,6 +389,7 @@ impl Manager {
     pub fn save(&self, s: &mut GraphStore, force_json: bool) {
         if s.cumulative {
             s.dirty = false;
+            s.json_dirty = false;
             return;
         }
         if let Err(e) = fs::create_dir_all(&s.dir) {
@@ -358,17 +406,20 @@ impl Manager {
             let _ = f.lock_exclusive();
             f
         });
-        let bin_tmp = s.dir.join("store.bin.tmp");
-        let bin = s.dir.join("store.bin");
-        if let Ok(bytes) = bincode::serialize(&s.data) {
-            if let Ok(mut f) = fs::File::create(&bin_tmp) {
-                let ok = f.write_all(&bytes).and_then(|_| f.sync_all()).is_ok();
-                drop(f);
-                if ok {
-                    let _ = fs::rename(&bin_tmp, &bin);
-                    s.disk_stamp = paths::file_mtime(&bin);
+        if s.dirty || force_json {
+            let bin_tmp = s.dir.join("store.bin.tmp");
+            let bin = s.dir.join("store.bin");
+            if let Ok(bytes) = bincode::serialize(&s.data) {
+                if let Ok(mut f) = fs::File::create(&bin_tmp) {
+                    let ok = f.write_all(&bytes).and_then(|_| f.sync_all()).is_ok();
+                    drop(f);
+                    if ok {
+                        let _ = fs::rename(&bin_tmp, &bin);
+                        s.disk_stamp = paths::file_mtime(&bin);
+                    }
                 }
             }
+            s.dirty = false;
         }
         let should_json = force_json
             || (s.json_dirty && s.last_json_save.elapsed() >= Duration::from_secs(self.json_export_secs));
@@ -386,7 +437,6 @@ impl Manager {
                 }
             }
         }
-        s.dirty = false;
     }
 
     pub fn start_saver(self: &Arc<Self>) {
@@ -398,9 +448,12 @@ impl Manager {
                 .read()
                 .map(|m| m.values().cloned().collect())
                 .unwrap_or_default();
+            let json_interval = Duration::from_secs(mgr.json_export_secs);
             for arc in stores {
                 if let Ok(mut s) = arc.try_write() {
-                    if s.dirty && s.last_json_save.elapsed() >= SAVE_DELAY {
+                    let need_bin = s.dirty && s.last_json_save.elapsed() >= SAVE_DELAY;
+                    let need_json = s.json_dirty && s.last_json_save.elapsed() >= json_interval;
+                    if need_bin || need_json {
                         mgr.save(&mut s, false);
                     }
                 }

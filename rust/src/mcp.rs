@@ -1,13 +1,19 @@
 // MCP stdio server (JSON-RPC 2.0, newline-delimited). Adds an optional `graph`
 // argument to every tool and a `memhub_graphs` discovery tool.
+use crate::analyze;
+use crate::compact::{self, CompactOptions};
 use crate::embed;
+use crate::exec::{self, ExecRequest};
+use crate::export;
 use crate::graph;
 use crate::manager::Manager;
 use crate::model::{Note, Node};
 use crate::registry::CUMULATIVE_KEY;
 use crate::store::GraphStore;
+use crate::tokens;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub fn run(mgr: Arc<Manager>) -> Result<(), String> {
@@ -33,7 +39,7 @@ pub fn run(mgr: Arc<Manager>) -> Result<(), String> {
             );
             continue;
         }
-        let has_id = body.get("id").map(|v| !v.is_null()).unwrap_or(false);
+        let has_id = body.get("id").is_some();
         let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
         match method {
             "initialize" => {
@@ -239,6 +245,194 @@ fn call_tool(mgr: &Arc<Manager>, params: &Value) -> Result<Value, String> {
         }
         "memhub_backup" => crate::manager::backup(mgr, &key).map_err(|e| e.message),
         "memhub_graphs" => Ok(mgr.list_graphs()),
+        "memhub_god_nodes" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let store = mgr.open(&key).map_err(|e| e.message)?;
+            let g = store.read().map_err(|_| "store lock".to_string())?;
+            Ok(json!({ "godNodes": analyze::god_nodes(&g, limit) }))
+        }
+        "memhub_communities" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let store = mgr.open(&key).map_err(|e| e.message)?;
+            let g = store.read().map_err(|_| "store lock".to_string())?;
+            Ok(json!({ "communities": analyze::communities(&g, limit) }))
+        }
+        "memhub_path" => {
+            let from = args
+                .get("from")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument: from".to_string())?;
+            let to = args
+                .get("to")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument: to".to_string())?;
+            let store = mgr.open(&key).map_err(|e| e.message)?;
+            let g = store.read().map_err(|_| "store lock".to_string())?;
+            Ok(analyze::shortest_path(&g, from, to))
+        }
+        "memhub_explain" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument: id".to_string())?;
+            let store = mgr.open(&key).map_err(|e| e.message)?;
+            let g = store.read().map_err(|_| "store lock".to_string())?;
+            Ok(analyze::explain(&g, id))
+        }
+        "memhub_analyze" => {
+            let god = args.get("god").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let comms = args.get("communities").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let cycles = args.get("cycles").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let surprising = args.get("surprising").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let store = mgr.open(&key).map_err(|e| e.message)?;
+            let g = store.read().map_err(|_| "store lock".to_string())?;
+            Ok(analyze::summary(&g, god, comms, cycles, surprising))
+        }
+        "memhub_export" => {
+            let format = args.get("format").and_then(|v| v.as_str()).unwrap_or("json");
+            let store = mgr.open(&key).map_err(|e| e.message)?;
+            let g = store.read().map_err(|_| "store lock".to_string())?;
+            let out = export::render(&g, format);
+            if out.body.len() > 200_000 {
+                Ok(json!({
+                    "truncated": true,
+                    "bytes": out.body.len(),
+                    "hint": format!("GET /api/export?format={} for the full export", format),
+                }))
+            } else {
+                Ok(json!({
+                    "format": format,
+                    "contentType": out.content_type,
+                    "body": out.body,
+                }))
+            }
+        }
+        "memhub_exec" => {
+            let command = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "missing required argument: command".to_string())?
+                .to_string();
+            let cwd = args
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let shell = args.get("shell").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let max_tokens = args
+                .get("max_tokens")
+                .or_else(|| args.get("maxTokens"))
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0)
+                .map(|n| n as usize)
+                .unwrap_or(1500);
+            let session = args
+                .get("session")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| Some("mcp".to_string()));
+            let agent = args
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| std::env::var("MEMHUB_AGENT").ok())
+                .filter(|s| !s.trim().is_empty());
+            let save_raw = args
+                .get("save_raw")
+                .or_else(|| args.get("saveRaw"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let target = if key == CUMULATIVE_KEY {
+                mgr.default_key.clone()
+            } else {
+                key.clone()
+            };
+            let res = exec::exec_command(
+                &mgr.data_dir,
+                &ExecRequest {
+                    command,
+                    cwd,
+                    shell,
+                    max_tokens,
+                    session,
+                    agent,
+                    graph: Some(target),
+                    save_raw,
+                },
+            )?;
+            Ok(serde_json::to_value(res).unwrap_or(Value::Null))
+        }
+        "memhub_compact" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required argument: text".to_string())?;
+            let command = args.get("command").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let exit_code = args.get("exit_code").or_else(|| args.get("exitCode")).and_then(|v| v.as_i64()).map(|n| n as i32);
+            let max_tokens = args
+                .get("max_tokens")
+                .or_else(|| args.get("maxTokens"))
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0)
+                .map(|n| n as usize)
+                .unwrap_or(1500);
+            let session = args
+                .get("session")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mcp");
+            let agent = args
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| std::env::var("MEMHUB_AGENT").ok())
+                .filter(|s| !s.trim().is_empty());
+            let res = compact::compact(
+                text,
+                &CompactOptions {
+                    command,
+                    exit_code,
+                    max_tokens,
+                    raw_log_path: None,
+                },
+            );
+            let target = if key == CUMULATIVE_KEY {
+                mgr.default_key.clone()
+            } else {
+                key.clone()
+            };
+            let _ = tokens::record_global(
+                &mgr.data_dir,
+                "terminal",
+                Some(&target),
+                Some(session),
+                agent.as_deref(),
+                res.stats.raw_tokens,
+                res.stats.used_tokens,
+                res.stats.saved_tokens,
+            );
+            Ok(serde_json::to_value(res).unwrap_or(Value::Null))
+        }
+        "memhub_tokens" => {
+            let scope = args
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+            if scope.as_deref() == Some("graph") {
+                let store = mgr.open(&key).map_err(|e| e.message)?;
+                let g = store.read().map_err(|_| "store lock".to_string())?;
+                let mut v = g.token_usage();
+                v["scope"] = json!("graph");
+                v["graph"] = json!(g.key);
+                Ok(v)
+            } else {
+                let ledger = tokens::load_global(&mgr.data_dir);
+                Ok(tokens::usage_json(&ledger))
+            }
+        }
         other => Err(format!("unknown tool: {}", other)),
     }
 }
@@ -299,6 +493,16 @@ fn recall(mgr: &Arc<Manager>, args: &Value, key: &str) -> Result<Value, String> 
             Ok(())
         })
         .map_err(|e| e.message)?;
+        let _ = tokens::record_global(
+            &mgr.data_dir,
+            "recall",
+            Some(&target),
+            Some(session),
+            agent.as_deref(),
+            used.saturating_add(saved),
+            used,
+            saved,
+        );
         return Ok(ctx);
     }
     let store = mgr.open(key).map_err(|e| e.message)?;
@@ -387,6 +591,7 @@ fn tools() -> Value {
                     "target": { "type": "string" },
                     "type": { "type": "string" },
                     "weight": { "type": "number" },
+                    "meta": { "type": "object" },
                     "graph": graph_prop
                 },
                 "required": ["source", "target"]
@@ -429,6 +634,129 @@ fn tools() -> Value {
             "name": "memhub_graphs",
             "description": "List isolated project graphs and the cumulative graph.",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        },
+        {
+            "name": "memhub_god_nodes",
+            "description": "Most-connected nodes (god nodes / hubs), ranked by confidence-weighted degree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "number", "description": "Max hubs (default 10, max 200)." },
+                    "graph": graph_prop
+                },
+                "required": []
+            }
+        },
+        {
+            "name": "memhub_communities",
+            "description": "Deterministic communities (weighted label propagation) with size, cohesion and label.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "number", "description": "Max communities (default 50)." },
+                    "graph": graph_prop
+                },
+                "required": []
+            }
+        },
+        {
+            "name": "memhub_path",
+            "description": "Shortest path between two nodes, with weakest-hop confidence (EXTRACTED or INFERRED).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string", "description": "Start node id (or exact label)." },
+                    "to": { "type": "string", "description": "End node id (or exact label)." },
+                    "graph": graph_prop
+                },
+                "required": ["from", "to"]
+            }
+        },
+        {
+            "name": "memhub_explain",
+            "description": "Explain one node: type, community, degree, edge types and strongest neighbours.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Node id (or exact label)." },
+                    "graph": graph_prop
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "memhub_analyze",
+            "description": "Graph report in one call: hubs, communities, import cycles and surprising cross-community links.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "god": { "type": "number", "description": "Hub count (default 10)." },
+                    "communities": { "type": "number", "description": "Community count (default 20)." },
+                    "cycles": { "type": "number", "description": "Cycle count (default 10)." },
+                    "surprising": { "type": "number", "description": "Surprising-link count (default 10)." },
+                    "graph": graph_prop
+                },
+                "required": []
+            }
+        },
+        {
+            "name": "memhub_export",
+            "description": "Export the graph as json, html, svg, graphml, cypher, wiki or obsidian. Large outputs are truncated; use GET /api/export for the full file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "description": "json (default), html, svg, graphml, cypher, wiki, obsidian." },
+                    "graph": graph_prop
+                },
+                "required": []
+            }
+        },
+        {
+            "name": "memhub_exec",
+            "description": "Run a terminal command in Rust, compact stdout/stderr to preserve critical diagnostics with minimal bloat, persist raw logs on failure/heavy truncation, and record saved tokens globally.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Terminal command string to execute." },
+                    "cwd": { "type": "string", "description": "Optional working directory." },
+                    "shell": { "type": "string", "description": "auto (default), cmd, pwsh, powershell, or sh." },
+                    "max_tokens": { "type": "number", "description": "Approximate token budget (default 1500)." },
+                    "session": { "type": "string", "description": "Session id for the global token ledger." },
+                    "agent": { "type": "string", "description": "Agent label for the global token ledger." },
+                    "save_raw": { "type": "boolean", "description": "Persist full raw log on failure or truncation (default true)." },
+                    "graph": graph_prop
+                },
+                "required": ["command"]
+            }
+        },
+        {
+            "name": "memhub_compact",
+            "description": "Compact raw terminal output without executing a command, preserving errors/diagnostics and recording saved tokens globally.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Raw terminal output text to compact." },
+                    "command": { "type": "string", "description": "Optional command hint for command-aware folding." },
+                    "exit_code": { "type": "number", "description": "Optional exit code (non-zero strengthens critical retention)." },
+                    "max_tokens": { "type": "number", "description": "Approximate token budget (default 1500)." },
+                    "session": { "type": "string", "description": "Session id for the global token ledger." },
+                    "agent": { "type": "string", "description": "Agent label for the global token ledger." },
+                    "graph": graph_prop
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "memhub_tokens",
+            "description": "Read global token savings across recall and terminal compaction (or scope=graph for one graph).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "description": "global (default) or graph." },
+                    "graph": graph_prop
+                },
+                "required": []
+            }
         }
     ])
 }
