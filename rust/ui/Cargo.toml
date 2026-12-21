@@ -3,6 +3,7 @@ name = "memhub-ui"
 version = "2.1.0"
 edition = "2021"
 description = "memHub neural graph renderer, compiled to WebAssembly"
+license = "LicenseRef-MITNC-1.0"
 publish = false
 
 [lib]
