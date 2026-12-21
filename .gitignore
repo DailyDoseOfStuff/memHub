@@ -5,3 +5,4 @@ server/data/
 .data/
 rust/target/
 *.local.md
+rust/ui/target/

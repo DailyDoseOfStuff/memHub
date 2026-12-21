@@ -183,7 +183,7 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-const NODE_TYPES = new Set(['project', 'file', 'concept', 'person', 'decision', 'session', 'note', 'function', 'variable']);
+const NODE_TYPES = new Set(['project', 'folder', 'file', 'concept', 'person', 'decision', 'session', 'note', 'function', 'variable']);
 
 function slugify(label) {
   return String(label).toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');

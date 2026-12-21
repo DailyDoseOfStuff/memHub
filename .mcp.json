@@ -2,7 +2,7 @@
   "mcpServers": {
     "memhub": {
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/server/src/mcp.js"],
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/memhub.js", "mcp"],
       "env": {}
     }
   }

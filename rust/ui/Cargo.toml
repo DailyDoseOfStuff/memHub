@@ -1,0 +1,20 @@
+[package]
+name = "memhub-ui"
+version = "2.1.0"
+edition = "2021"
+description = "memHub neural graph renderer, compiled to WebAssembly"
+license = "LicenseRef-MITNC-1.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

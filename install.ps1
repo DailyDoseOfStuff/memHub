@@ -29,6 +29,17 @@ if (-not $RepoPath) {
 $RepoPath = (Resolve-Path $RepoPath).Path
 $Mcp = Join-Path $RepoPath 'server\src\mcp.js'
 if (-not (Test-Path $Mcp)) { throw "memHub checkout not found at $RepoPath (missing server\src\mcp.js)" }
+$RustBin = Join-Path $RepoPath 'rust\target\release\memhubd.exe'
+$DataDir = if ($env:MEMHUB_DATA) { $env:MEMHUB_DATA } elseif (Test-Path (Join-Path $RepoPath 'server\data\store.json')) { Join-Path $RepoPath 'server\data' } else { Join-Path $env:USERPROFILE '.memhub-graph' }
+if (Test-Path $RustBin) {
+  $McpCmd = $RustBin
+  $McpArgs = @('mcp')
+  Write-Host "Using Rust engine: $RustBin mcp"
+} else {
+  $McpCmd = 'node'
+  $McpArgs = @($Mcp)
+  Write-Host "Rust binary not found; using JS fallback: node $Mcp"
+}
 
 function JsonReplace($file, $script) {
   if (Test-Path $file) {
@@ -67,10 +78,14 @@ if (-not $SkipClaude) {
 if (-not $SkipCodex) {
   $cfg = "$env:USERPROFILE\.codex\config.toml"
   Write-Host "=> Codex: $cfg"
+  $tomlCmd = $McpCmd -replace '\\', '/'
+  $tomlArgs = ($McpArgs | ForEach-Object { '"' + ($_ -replace '\\', '/') + '"' }) -join ', '
+  $tomlData = $DataDir -replace '\\', '/'
   $block = @"
 [mcp_servers.memhub]
-command = "node"
-args = ["$Mcp"]
+command = "$tomlCmd"
+args = [$tomlArgs]
+env = { MEMHUB_AGENT = "codex", MEMHUB_DATA = "$tomlData" }
 "@
   $toml = if (Test-Path $cfg) { Get-Content $cfg -Raw } else { '' }
   # drop any previous memhub block, then append the fresh one
@@ -87,9 +102,9 @@ if (-not $SkipCursor) {
   JsonReplace $f { param($json)
     if (-not $json.mcpServers) { $json | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([PSCustomObject]@{}) }
     if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
-    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
-    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
-    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'cursor' }) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue $McpCmd -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($McpArgs) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'cursor'; MEMHUB_DATA = $DataDir }) -Force
   }
 }
 
@@ -102,9 +117,9 @@ if (-not $SkipOpCode) {
     if (-not $json.mcp.memhub) { $json.mcp | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
     $json.mcp.memhub | Add-Member -NotePropertyName type -NotePropertyValue 'local' -Force
     $json.mcp.memhub | Add-Member -NotePropertyName enabled -NotePropertyValue $true -Force
-    if (-not $json.mcp.memhub.command) { $json.mcp.memhub | Add-Member -NotePropertyName command -NotePropertyValue ([PSCustomObject]@{}) }
-    $json.mcp.memhub.command | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
-    $json.mcp.memhub.command | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
+    $ocCmd = @($McpCmd) + @($McpArgs)
+    $json.mcp.memhub | Add-Member -NotePropertyName command -NotePropertyValue $ocCmd -Force
+    $json.mcp.memhub | Add-Member -NotePropertyName environment -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'opencode'; MEMHUB_DATA = $DataDir }) -Force
   }
 }
 
@@ -115,22 +130,23 @@ if (-not $SkipGemini) {
   JsonReplace $f { param($json)
     if (-not $json.mcpServers) { $json | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([PSCustomObject]@{}) }
     if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
-    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
-    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
-    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'gemini-cli' }) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue $McpCmd -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($McpArgs) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'gemini-cli'; MEMHUB_DATA = $DataDir }) -Force
   }
 }
 
-# ---------- Antigravity IDE (~/.gemini/antigravity-ide/mcp_config.json) ----------
+# ---------- Antigravity (~/.gemini/config/mcp_config.json + legacy antigravity-ide) ----------
 if (-not $SkipAntigravity) {
-  $f = "$env:USERPROFILE\.gemini\antigravity-ide\mcp_config.json"
-  Write-Host "=> Antigravity IDE: $f"
-  JsonReplace $f { param($json)
-    if (-not $json.mcpServers) { $json | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([PSCustomObject]@{}) }
-    if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
-    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
-    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
-    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'antigravity' }) -Force
+  foreach ($f in @("$env:USERPROFILE\.gemini\config\mcp_config.json", "$env:USERPROFILE\.gemini\antigravity-ide\mcp_config.json")) {
+    Write-Host "=> Antigravity: $f"
+    JsonReplace $f { param($json)
+      if (-not $json.mcpServers) { $json | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([PSCustomObject]@{}) }
+      if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
+      $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue $McpCmd -Force
+      $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($McpArgs) -Force
+      $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'antigravity'; MEMHUB_DATA = $DataDir }) -Force
+    }
   }
 }
 
@@ -141,9 +157,9 @@ if (-not $SkipClaudeDesktop) {
   JsonReplace $f { param($json)
     if (-not $json.mcpServers) { $json | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([PSCustomObject]@{}) }
     if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
-    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
-    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
-    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'claude-desktop' }) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue $McpCmd -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($McpArgs) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'claude-desktop'; MEMHUB_DATA = $DataDir }) -Force
   }
 }
 
@@ -155,9 +171,9 @@ if (-not $SkipVSCode) {
     if (-not $json.servers) { $json | Add-Member -NotePropertyName servers -NotePropertyValue ([PSCustomObject]@{}) }
     if (-not $json.servers.memhub) { $json.servers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
     $json.servers.memhub | Add-Member -NotePropertyName transport -NotePropertyValue 'stdio' -Force
-    $json.servers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
-    $json.servers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
-    $json.servers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'vscode' }) -Force
+    $json.servers.memhub | Add-Member -NotePropertyName command -NotePropertyValue $McpCmd -Force
+    $json.servers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($McpArgs) -Force
+    $json.servers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'vscode'; MEMHUB_DATA = $DataDir }) -Force
   }
 }
 
@@ -168,9 +184,9 @@ if (-not $SkipCopilot) {
   JsonReplace $f { param($json)
     if (-not $json.mcpServers) { $json | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([PSCustomObject]@{}) }
     if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
-    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue 'node' -Force
-    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($Mcp) -Force
-    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'copilot-cli' }) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue $McpCmd -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($McpArgs) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'copilot-cli'; MEMHUB_DATA = $DataDir }) -Force
   }
 }
 

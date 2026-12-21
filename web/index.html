@@ -4,83 +4,68 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>memHub</title>
-  <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/hub.css" />
 </head>
 <body>
-  <header id="topbar">
-    <div class="brand">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-        <circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/>
-        <path d="M8.5 7.5 11 15.5M15.5 7.5 13 15.5M9 6h6"/>
-      </svg>
-      <span>memHub</span>
-      <span id="conn-dot" class="dot off" title="checking..."></span>
-    </div>
-    <div class="graph-picker">
-      <select id="graph-select" title="Switch between isolated project graphs" autocomplete="off">
-        <option value="">Loading graphs...</option>
-      </select>
-      <span id="readonly-badge" class="badge hidden" title="All projects is a cumulative, read-only view">read-only</span>
-    </div>
-    <div class="search-wrap" id="search-wrap">
-      <input id="search-input" type="text" placeholder="Search nodes... ( / )" autocomplete="off" spellcheck="false" />
-      <div id="search-results" class="dropdown hidden"></div>
-    </div>
-    <div id="type-filters" class="filters"></div>
-    <select id="project-filter" title="Filter the graph by project galaxy" autocomplete="off">
-      <option value="">All projects</option>
-    </select>
-    <div id="token-bar" class="token-bar" title="Tokens saved vs full-fat context">
-      <div id="token-bar-fill"></div>
-      <span id="token-bar-label">&ndash;</span>
-    </div>
-    <div class="actions">
-      <button id="add-node-btn" class="btn primary" title="Create node">+ Node</button>
-      <button id="dashboard-btn" class="btn" title="Token savings dashboard">Dashboard</button>
-      <button id="backup-btn" class="btn" title="Write full backup to server/data/">Backup</button>
-      <button id="stats-btn" class="btn" title="Graph statistics">Stats</button>
-      <button id="log-btn" class="btn" title="Recent activity log">Log</button>
+  <canvas id="gl"></canvas>
+  <div id="labels" aria-hidden="true"></div>
+
+  <header id="top">
+    <div class="brand"><span class="sq"></span>memHub</div>
+    <nav id="tabs"></nav>
+    <div class="top-right">
+      <div class="seg" role="group" aria-label="View">
+        <button id="mode-brain" class="on" title="Brain view (B)">Brain</button>
+        <button id="mode-galaxy" title="Galaxy view (G)">Galaxy</button>
+      </div>
+      <a class="classic" href="/classic.html" title="Editing tools, savings dashboard, backups">Classic</a>
+      <span id="live" class="live off"><i></i><b>LIVE</b> <span id="clock">--:--:--</span></span>
     </div>
   </header>
 
-  <main id="main">
-    <aside id="library">
-      <div id="library-head">
-        <span class="lib-title">Library</span>
-        <button id="library-collapse" class="btn subtle" title="Collapse library">&laquo;</button>
-      </div>
-      <input id="library-search" type="text" placeholder="Filter nodes... (label, stored, type)" autocomplete="off" spellcheck="false" />
-      <div id="library-body"></div>
-    </aside>
-    <div id="graph-pane">
-      <div id="graph-3d"></div>
-      <div id="graph-2d" class="hidden"></div>
-      <div id="starfield" aria-hidden="true"></div>
-      <div id="graph-empty" class="empty hidden">Empty graph &mdash; connect your first model agent via MCP, or add a node.</div>
-      <div id="recents" class="hidden"></div>
-      <div id="view-hud" aria-label="Graph view controls">
-        <div class="hud-seg" role="group" aria-label="Graph view mode">
-          <button id="view-3d-btn" class="hud-btn active" title="3D interactive link universe (V)">3D View</button>
-          <button id="view-2d-btn" class="hud-btn" title="2D top-down clustered map (V)">2D Clusters</button>
-        </div>
-        <div id="cam-mode-group" class="hud-seg" role="group" aria-label="3D camera viewpoint">
-          <button id="cam-center-btn" class="hud-btn active" title="View from the center of the graph looking outward">Inside Center</button>
-          <button id="cam-overview-btn" class="hud-btn" title="Orbit outside to view the full constellation">Overview</button>
-        </div>
-        <button id="recenter-btn" class="hud-btn single" title="Re-center camera (C)">Re-center</button>
-        <span id="live-status" class="hud-meta" title="Live graph sync status"></span>
-      </div>
-      <button id="sidebar-toggle" class="btn subtle" title="Pin panel open">&#9776;</button>
-    </div>
-    <aside id="sidebar">
-      <button id="sidebar-close" class="btn subtle" title="Close panel">&#10005;</button>
-      <div id="sidebar-body"></div>
-    </aside>
-  </main>
+  <div id="search-box">
+    <input id="search" type="text" placeholder="Search notes..." autocomplete="off" spellcheck="false" />
+    <kbd>/</kbd>
+    <div id="results" class="hidden"></div>
+  </div>
 
-  <div id="modal-overlay" class="modal-overlay hidden"></div>
-  <div id="toasts"></div>
+  <aside id="hud">
+    <div class="hud-title"><span class="sq"></span><span id="net-name">MEMHUB NETWORK</span> <em>v2.1</em></div>
+    <section class="card">
+      <h3>Recent edits <span id="today">0 today</span></h3>
+      <ol id="recent"></ol>
+    </section>
+    <section class="card">
+      <h3>Activity <span id="act-total">0</span></h3>
+      <svg id="spark" viewBox="0 0 100 28" preserveAspectRatio="none"><path id="spark-fill" /><path id="spark-line" /></svg>
+      <div class="axis"><span>14d ago</span><span>today</span></div>
+    </section>
+    <section class="card">
+      <h3>Vault</h3>
+      <dl id="vault"></dl>
+    </section>
+  </aside>
 
-  <script src="/boot.js"></script>
+  <aside id="detail" class="hidden">
+    <button id="detail-close" title="Close (Esc)">&times;</button>
+    <div id="detail-type" class="dtype"></div>
+    <h2 id="detail-label"></h2>
+    <code id="detail-id"></code>
+    <dl id="detail-meta"></dl>
+    <h4>Links</h4>
+    <ul id="detail-links"></ul>
+    <h4>Notes</h4>
+    <ul id="detail-notes"></ul>
+  </aside>
+
+  <div id="empty" class="hidden">Empty graph. Connect an agent over MCP to start adding memory.</div>
+
+  <footer id="bottom">
+    <div id="tagline">Every note a node. Every link a thread.</div>
+    <div id="keys"><b>DRAG</b> orbit <b>RIGHT</b> pan <b>WHEEL</b> zoom <b>B</b> brain <b>G</b> galaxy <b>SPACE</b> spin <b>/</b> search <b>R</b> reset</div>
+  </footer>
+  <div id="perf"></div>
+
+  <script src="/hub.js"></script>
 </body>
 </html>
