@@ -9,7 +9,7 @@
       "name": "memhub",
       "source": "./",
       "description": "Shared memory graph: MCP tools (recall/save/find/link) + 3D context universe web UI. All agents, one brain.",
-      "version": "2.1.0",
+      "version": "2.2.0",
       "author": {
         "name": "DailyDoseOfStuff"
       },

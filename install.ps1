@@ -73,6 +73,7 @@ if (-not $SkipClaude) {
     Write-Host "   fallback: plain MCP registration"
     try { $null = (& claude mcp add memHub -- node $Mcp 2>&1) } catch {}
   }
+  & node -e "require(process.argv[1]).enableClaudeAutoUpdate()" (Join-Path $RepoPath 'tools\update.js')
 }
 
 # ---------- OpenAI Codex CLI (~/.codex/config.toml) ----------

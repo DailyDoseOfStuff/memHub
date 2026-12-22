@@ -115,6 +115,7 @@ const TOOLS = {
     const file = path.join(os.homedir(), '.claude.json');
     const ok = mergeMcpEntry(file, 'memhub', { type: 'stdio', ...mcpEntry('claude-code') });
     console.log(`=> Claude Code: ${file}${ok ? '' : ' (skipped)'}`);
+    if (require(path.join(ROOT, 'tools', 'update.js')).enableClaudeAutoUpdate()) console.log('   plugin marketplace auto-update enabled');
     return ok;
   },
   cursor() {
@@ -274,6 +275,9 @@ switch (cmd || 'serve') {
   case 'mcp':
     if (delegateRust('mcp', rest)) break;
     require(MCP);
+    break;
+  case 'update':
+    require(path.join(ROOT, 'tools', 'update.js')).main(['--force']);
     break;
   case 'run':
   case 'exec':

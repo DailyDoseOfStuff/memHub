@@ -15,6 +15,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 COPY server/ server/
+COPY tools/update.js tools/
 COPY web/ web/
 RUN mkdir -p /data
 

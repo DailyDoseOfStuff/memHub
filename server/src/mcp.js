@@ -10,6 +10,7 @@ const exporter = require('./export');
 const auth = require('./auth');
 
 store.load();
+require('../../tools/update').background();
 
 const TOOLS = [
   {
