@@ -21,7 +21,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-blue" alt="License: MITNC-1.0"/></a>
   <img src="https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=nodedotjs&logoColor=white" alt="Node 22.12+"/>
   <img src="https://img.shields.io/badge/version-2.2.0-0b7285" alt="Version 2.2.0"/>
-  <img src="https://img.shields.io/badge/tests-61%20JS%20%2B%2011%20Rust-118d4f" alt="Tests"/>
+  <img src="https://img.shields.io/badge/tests-65%20JS%20%2B%2060%20Rust-118d4f" alt="Tests"/>
   <img src="https://img.shields.io/badge/layout-bit--identical-6f42c1" alt="Layout parity"/>
 </p>
 
@@ -68,7 +68,7 @@ memhub_recall { "query": "current project decisions", "budget": 1500 }
 
 ## Interactive Graph UI
 
-`http://127.0.0.1:4777` opens the **neural view**: a Rust renderer compiled to WebAssembly (`rust/ui`, no dependencies, 124 KB) that draws your graph as a wireframe **brain** or a spiral **galaxy** with WebGL2. Rust does the layout, camera, picking and labels; a small JS file only feeds the GPU and the HUD (recent edits, activity, vault stats, search, node details, live updates).
+`http://127.0.0.1:4777` opens the **neural view**: a Rust renderer compiled to WebAssembly (`rust/ui`, no dependencies, 142 KB) that draws your graph as a wireframe **brain** or a spiral **galaxy** with WebGL2. Rust does the layout, camera, picking and labels; a small JS file only feeds the GPU and the HUD (recent edits, activity, vault stats, search, node details, live updates).
 
 | Key | What it does |
 |---|---|
@@ -118,7 +118,7 @@ Full methodology and reproducible scripts live in [bench/README.md](bench/README
 
 | Capability | Details |
 |---|---|
-| **Cross-Model Shared Memory** | Unified local store for Claude Code, Claude Desktop, Codex, Cursor, opencode, Gemini CLI, Antigravity, VS Code Copilot, and Copilot CLI. |
+| **Cross-Model Shared Memory** | Unified local store for Claude Code, Claude Desktop, Codex, Cursor, opencode, Gemini CLI, Antigravity, VS Code Copilot, Copilot CLI, and Freebuff Desktop. |
 | **Budgeted Context Recall** | Rank-then-fill assembly, Jaccard near-duplicate note pruning, compact neighbor rows (`label*weight`), and hard token ceiling enforcement. |
 | **Terminal Output Compaction** | `memhub run -- <cmd>` or MCP `memhub_exec` runs a command and returns only `$ command` plus the compacted output (errors kept, ANSI/progress/log noise stripped). Raw log on failure; savings in the token dashboard. |
 | **Codebase Graph Importer** | Built-in zero-dependency parser (`tools/codegraph.js`) for JS/TS, Python, Rust, and Swift extracting `contains`, `defines`, `used-in`, and `imports` edges. |
@@ -175,7 +175,7 @@ git clone https://github.com/DailyDoseOfStuff/memHub.git
 cd memHub
 npm install        # optional: installs @xenova/transformers for local embeddings
 npm start          # starts web UI + REST API on http://127.0.0.1:4777
-npm test           # runs 61 offline end-to-end tests
+npm test           # 65 offline end-to-end tests + the auto-update suite
 ```
 
 On Windows, `powershell -ExecutionPolicy Bypass -File .\install.ps1` auto-configures up to 10 AI coding harnesses in one pass.
@@ -218,14 +218,15 @@ docker compose down
 
 ## Auto-update
 
-Each time an agent starts memHub over MCP, a background check (at most once an hour) updates the install, so a push to the default branch reaches it on a later start.
+Each time an agent starts memHub over MCP, a background check (at most once an hour) updates every memHub checkout it finds, so a push to the default branch reaches existing installs on a later start. Both MCP engines (`server/src/mcp.js` for Node, `memhubd mcp` for Rust) run `tools/update.js`. `memhub setup` and `install.ps1` wire every provider below to that same checkout, so one fast-forward updates them all.
 
 | Install | How it updates |
 |---|---|
-| Git clone, including clones in the Gemini and Antigravity plugin or extension folders | Fast-forwards to the default branch and rebuilds `memhubd` if `rust/` changed |
-| Claude Code plugin | Claude Code marketplace auto-update: `memhub setup` turns it on, or use `/plugin` > Marketplaces > memhub-marketplace. It only picks up a new `version`, so bump it in every release |
+| Git checkout wired into Claude Desktop, Codex, Cursor, opencode, Gemini CLI, Antigravity, VS Code, Copilot CLI, or Freebuff Desktop | Fast-forwards to the default branch and rebuilds `memhubd` when `rust/` changed. Every provider launches the checkout's `memhubd`/`mcp.js`, so all of them pick up the update on next start |
+| Harness clones in `~/.gemini/extensions`, `~/.gemini/config/plugins`, `~/.gemini/antigravity/plugins`, `~/.gemini/antigravity-cli/plugins`, and `~/.claude/plugins/marketplaces` | Pulled in the same pass when their `package.json` name is `@dailydoseofstuff/memhub` |
+| Claude Code plugin (`memhub@memhub-marketplace`) | Claude Code marketplace auto-update, turned on by `memhub setup` / `install.ps1` (`extraKnownMarketplaces.memhub-marketplace.autoUpdate = true`). The plugin cache is a copy, so every release must bump the version in `package.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `rust/Cargo.toml`, and the `web/index.html` header |
 
-A clone with local changes, on another branch, or that cannot fast-forward is left alone. Run `memhub update` to check now and see why. Set `MEMHUB_NO_UPDATE=1` to turn the check off. Installs older than 2.2.0 need one manual `git pull`, plus `cargo build --release --manifest-path rust/Cargo.toml` if they run `memhubd`. Whatever is pushed to the default branch runs on every install, so protect that branch.
+A checkout with local changes, on another branch, or that cannot fast-forward is left alone. Run `memhub update` to check now and see each checkout's result (`updated: 2.2.0, engine rebuilt`, `skipped: local changes`, ...). Set `MEMHUB_NO_UPDATE=1` to turn the check off. Installs older than 2.2.0 need one manual `git pull`, plus `cargo build --release --manifest-path rust/Cargo.toml` if they run `memhubd`. Whatever is pushed to the default branch runs on every install, so protect that branch.
 
 ## MCP Tools Reference
 
@@ -290,7 +291,7 @@ memHub/
 ├── bench/                     # Latency, memory, and token-savings benchmark suite
 ├── client/                    # PowerShell REST CLI
 ├── skills/ & commands/        # Claude Code recall-first protocol skill and /remember command
-└── test.js                    # 61 end-to-end tests
+└── test.js                    # 65 end-to-end tests (auto-update suite lives in tests/)
 ```
 
 ---

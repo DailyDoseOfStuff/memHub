@@ -229,8 +229,6 @@ Any MCP client that configures stdio servers with the standard `mcpServers` shap
 
 Restart the client after editing its config. If the client cannot find `node` on PATH, use the full path to `node.exe` in `command`/`args`.
 
-Restart the client after editing its config. If the client cannot find `node` on PATH, use the full path to `node.exe` in `command`/`args`.
-
 ## Starting the web UI
 
 ```
@@ -238,7 +236,7 @@ cd <path\to>\memHub
 npm start
 ```
 
-Then open `http://127.0.0.1:4777`. The UI reads and writes the same store that every MCP session uses; there is no login and the server binds to localhost only.
+Then open `http://127.0.0.1:4777`. The UI reads and writes the same store that every MCP session uses; the server binds to localhost and injects the per-install API token into the page.
 
 ## Agent usage pattern (recommended)
 

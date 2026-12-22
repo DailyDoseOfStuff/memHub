@@ -24,8 +24,20 @@ function run(command, args, timeout) {
 
 function git(dir, ...args) {
   const res = run('git', ['-C', dir, ...args], 120000);
-  return res.status === 0 ? res.stdout.trim() : null;
+  if (res.status === 0) return res.stdout.trim();
+  const err = (res.error ? res.error.message : res.stderr || '').trim().split(/\r?\n/)[0];
+  git.lastError = err || `exit ${res.status}`;
+  return null;
 }
+
+// Copy-installed plugin dirs and git clones that other harnesses run memHub from.
+const SCAN_DIRS = [
+  ['.gemini', 'extensions'],
+  ['.gemini', 'config', 'plugins'],
+  ['.gemini', 'antigravity', 'plugins'],
+  ['.gemini', 'antigravity-cli', 'plugins'],
+  ['.claude', 'plugins', 'marketplaces'],
+];
 
 function readJson(file) {
   try {
@@ -37,7 +49,7 @@ function readJson(file) {
 
 function installs() {
   const found = [ROOT];
-  for (const parent of [['.gemini', 'extensions'], ['.gemini', 'config', 'plugins'], ['.gemini', 'antigravity', 'plugins']]) {
+  for (const parent of SCAN_DIRS) {
     const base = path.join(os.homedir(), ...parent);
     let names = [];
     try {
@@ -86,11 +98,11 @@ function pull(dir, state) {
   const remoteHead = git(dir, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD');
   const main = remoteHead ? remoteHead.replace(/^origin\//, '') : ['main', 'master'].find((name) => name === head);
   if (!main || head !== main) return 'skipped: not on the default branch';
-  if (git(dir, 'status', '--porcelain', '--untracked-files=no') !== '') return 'skipped: local changes';
-  if (git(dir, 'fetch', '--quiet', 'origin', main) === null) return 'skipped: fetch failed';
+  if (git(dir, 'status', '--porcelain', '--untracked-files=no') !== '') return `skipped: local changes${git.lastError ? ` (${git.lastError})` : ''}`;
+  if (git(dir, 'fetch', '--quiet', 'origin', main) === null) return `skipped: fetch failed (${git.lastError})`;
   const before = git(dir, 'rev-parse', 'HEAD');
   if (state.built === undefined) state.built = git(dir, 'rev-parse', 'HEAD:rust');
-  if (git(dir, 'merge', '--ff-only', '--quiet', `origin/${main}`) === null) return 'skipped: cannot fast-forward';
+  if (git(dir, 'merge', '--ff-only', '--quiet', `origin/${main}`) === null) return `skipped: cannot fast-forward (${git.lastError})`;
   const after = git(dir, 'rev-parse', 'HEAD');
   const version = (readJson(path.join(dir, 'package.json')) || {}).version;
   const change = before === after ? 'current' : 'updated';
@@ -100,7 +112,7 @@ function pull(dir, state) {
 function update(dir, force) {
   if (!fs.existsSync(path.join(dir, '.git'))) return 'skipped: not a git clone';
   const gitDir = git(dir, 'rev-parse', '--absolute-git-dir');
-  if (!gitDir) return 'skipped: git unavailable';
+  if (!gitDir) return `skipped: git unavailable (${git.lastError})`;
   const stateFile = path.join(gitDir, 'memhub-update.json');
   const lock = path.join(gitDir, 'memhub-update.lock');
   const state = readJson(stateFile) || {};

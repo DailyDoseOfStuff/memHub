@@ -208,4 +208,4 @@ if (-not $SkipFreebuff) {
 
 Write-Host "`nDone. Every wired tool now shares the same memory graph."
 Write-Host "Universe UI:  cd '$RepoPath'; docker compose up -d   (or npm start)"
-Write-Host "Health check: http://127.0.0.1:4777/api/health"
+Write-Host "Web UI:       http://127.0.0.1:4777/   (API routes need the token in <data>\auth-token)"

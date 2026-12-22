@@ -4,12 +4,22 @@
 
 ### Added
 
-- 2.2.0: installs update themselves. When an agent starts memHub over MCP, git
-  clones (including ones in Gemini and Antigravity plugin folders) fast-forward to the
-  default branch at most once an hour and rebuild the Rust engine if it changed.
-  Clones with local changes or on another branch are left alone. `memhub update`
-  runs the check now; `MEMHUB_NO_UPDATE=1` turns it off.
+- 2.2.0: installs update themselves. When an agent starts memHub over MCP,
+  every memHub git checkout it can find (the running install, `~/.gemini`
+  extension/plugin clones, Antigravity plugin clones, and Claude Code
+  marketplace clones) fast-forwards to the default branch at most once an hour
+  and rebuilds the Rust engine if `rust/` changed. Checkouts with local changes,
+  on another branch, or that cannot fast-forward are left alone. Every provider
+  wired by `install.ps1`/`memhub setup` launches that checkout, so one update
+  covers Claude Desktop, Codex, Cursor, opencode, Gemini CLI, Antigravity,
+  VS Code, Copilot CLI, and Freebuff Desktop. `memhub update` runs the check
+  now; `MEMHUB_NO_UPDATE=1` turns it off.
 - `memhub setup` turns on Claude Code auto-update for the memHub marketplace.
+- Local HTTP API hardening: `/api/*` now requires a per-install token
+  (`<data>/auth-token`, `X-MemHub-Token` or `Authorization: Bearer`), rejects
+  non-loopback `Host` and cross-origin requests, drops wildcard CORS, and
+  requires JSON content type on writes. `POST /api/exec` is opt-in
+  (`MEMHUB_ALLOW_EXEC=1`).
 
 - Neural view at `/`: a Rust graph renderer compiled to WebAssembly
   (`rust/ui`), drawn with WebGL2 as a wireframe brain or a spiral galaxy, with a

@@ -14,10 +14,44 @@ const SOURCE = path.join(TMP, 'source');
 const ORIGIN = path.join(TMP, 'origin.git');
 const INSTALL = path.join(TMP, 'install');
 const PLUGIN = path.join(HOME, '.gemini', 'config', 'plugins', 'memhub');
+const CLONES = {
+  install: INSTALL,
+  geminiPlugin: PLUGIN,
+  geminiExtension: path.join(HOME, '.gemini', 'extensions', 'memhub'),
+  antigravityPlugin: path.join(HOME, '.gemini', 'antigravity', 'plugins', 'memhub'),
+  antigravityCliPlugin: path.join(HOME, '.gemini', 'antigravity-cli', 'plugins', 'memhub'),
+  claudeMarketplace: path.join(HOME, '.claude', 'plugins', 'marketplaces', 'memhub-marketplace'),
+};
 const EXE = process.platform === 'win32' ? 'memhubd.exe' : 'memhubd';
 const BIN = path.join(INSTALL, 'rust', 'target', 'release', EXE);
 const ENV = { RUSTUP_HOME: path.join(os.homedir(), '.rustup'), CARGO_HOME: path.join(os.homedir(), '.cargo'), ...process.env, HOME, USERPROFILE: HOME, MEMHUB_DATA: path.join(TMP, 'data'), MEMHUB_NO_EMBED: '1' };
 delete ENV.MEMHUB_NO_UPDATE;
+
+const PROVIDERS = (home) => {
+  const appData = path.join(home, 'AppData', 'Roaming');
+  return [
+    ['Codex CLI', path.join(home, '.codex', 'config.toml')],
+    ['Cursor', path.join(home, '.cursor', 'mcp.json')],
+    ['opencode', path.join(home, '.config', 'opencode', 'opencode.json')],
+    ['Gemini CLI', path.join(home, '.gemini', 'settings.json')],
+    ['Antigravity', path.join(home, '.gemini', 'config', 'mcp_config.json')],
+    ['Antigravity legacy', path.join(home, '.gemini', 'antigravity-ide', 'mcp_config.json')],
+    ['Claude Desktop', path.join(appData, 'Claude', 'claude_desktop_config.json')],
+    ['VS Code', path.join(appData, 'Code', 'User', 'mcp.json')],
+    ['Copilot CLI', path.join(home, '.copilot', 'config.json')],
+    ['Freebuff Desktop', path.join(home, '.agents', 'mcp.json')],
+  ];
+};
+
+function copyRepo(dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  const files = sh('git', ['ls-files', '-co', '--exclude-standard'], REPO).split('\n');
+  for (const file of files) {
+    if (!fs.existsSync(path.join(REPO, file))) continue;
+    fs.mkdirSync(path.dirname(path.join(dest, file)), { recursive: true });
+    fs.copyFileSync(path.join(REPO, file), path.join(dest, file));
+  }
+}
 
 function sh(command, args, cwd) {
   const res = spawnSync(command, args, { cwd, encoding: 'utf8', env: ENV });
@@ -86,19 +120,14 @@ async function until(check, ms) {
 
 async function main() {
   fs.mkdirSync(HOME, { recursive: true });
-  const files = sh('git', ['ls-files', '-co', '--exclude-standard'], REPO).split('\n');
-  for (const file of files) {
-    if (!fs.existsSync(path.join(REPO, file))) continue;
-    fs.mkdirSync(path.dirname(path.join(SOURCE, file)), { recursive: true });
-    fs.copyFileSync(path.join(REPO, file), path.join(SOURCE, file));
-  }
+  copyRepo(SOURCE);
   git(SOURCE, 'init', '-q', '-b', 'master');
   git(SOURCE, 'add', '-A');
   git(SOURCE, 'commit', '-qm', 'base');
   git(TMP, 'init', '-q', '--bare', '-b', 'master', ORIGIN);
   git(SOURCE, 'push', '-q', ORIGIN, 'HEAD:master');
   git(TMP, 'clone', '-q', ORIGIN, INSTALL);
-  git(TMP, 'clone', '-q', ORIGIN, PLUGIN);
+  for (const dir of Object.values(CLONES).slice(1)) git(TMP, 'clone', '-q', ORIGIN, dir);
 
   const base = version(INSTALL);
   let command = process.execPath;
@@ -111,12 +140,11 @@ async function main() {
 
   release('9.0.0');
   assert.equal(await startMcp(command, args), base);
-  await until(() => state(INSTALL) && state(PLUGIN), 20 * 60 * 1000);
-  assert.equal(version(INSTALL), '9.0.0');
-  assert.equal(version(PLUGIN), '9.0.0');
+  await until(() => Object.values(CLONES).every(state), 20 * 60 * 1000);
+  for (const [name, dir] of Object.entries(CLONES)) assert.equal(version(dir), '9.0.0', `${name} clone was not updated`);
   if (RUST) assert.match(state(INSTALL).result, /engine rebuilt/);
   assert.equal(await startMcp(command, args), '9.0.0');
-  console.log(`PASS MCP start updates the install and the Gemini plugin clone (${RUST ? 'rust' : 'node'} engine)`);
+  console.log(`PASS MCP start updates the install and every harness clone (${RUST ? 'rust' : 'node'} engine)`);
 
   release('9.0.1');
   await startMcp(command, args);
@@ -152,6 +180,27 @@ async function main() {
   assert.equal(saved.extraKnownMarketplaces['memhub-marketplace'].autoUpdate, true);
   assert.equal(saved.model, 'x');
   console.log('PASS Claude marketplace auto-update is enabled without touching other settings');
+
+  if (process.platform === 'win32') {
+    const appData = path.join(HOME, 'AppData', 'Roaming');
+    fs.mkdirSync(appData, { recursive: true });
+    const res = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(INSTALL, 'install.ps1'), '-SkipClaude'], { encoding: 'utf8', env: { ...ENV, APPDATA: appData } });
+    assert.equal(res.status, 0, `install.ps1 failed\n${res.stdout}\n${res.stderr}`);
+    const target = (RUST ? BIN : path.join(INSTALL, 'server', 'src', 'mcp.js')).replace(/\\/g, '/');
+    for (const [name, file] of PROVIDERS(HOME)) {
+      const text = fs.readFileSync(file, 'utf8').replace(/\\\\/g, '/').replace(/\\/g, '/');
+      assert.ok(text.includes(target), `${name} config does not launch the updated install (${target})`);
+    }
+    console.log('PASS install.ps1 wires every provider to the auto-updated install');
+  }
+
+  const CACHE = path.join(TMP, 'plugin-cache-copy');
+  copyRepo(CACHE);
+  release('9.0.2');
+  const cacheRun = sh(process.execPath, [path.join(CACHE, 'tools', 'update.js'), '--force']);
+  assert.match(cacheRun, /not a git clone/);
+  assert.equal(version(CLONES.claudeMarketplace), '9.0.2');
+  console.log('PASS a copied Claude plugin updates the marketplace clone');
 
   const versions = [
     version(REPO),
