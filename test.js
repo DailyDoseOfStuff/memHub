@@ -91,13 +91,34 @@ async function main() {
     const { json, headers } = await j('GET', '/api/health', null, 200);
     assert.equal(json.ok, true);
     assert.equal(json.counts.nodes, 0);
-    assert.equal(headers.get('access-control-allow-origin'), '*');
+    assert.equal(headers.get('access-control-allow-origin'), null, 'no wildcard CORS');
   });
 
   await t('CORS preflight: OPTIONS -> 204', async () => {
     const res = await fetch(`${BASE}/api/health`, { method: 'OPTIONS' });
     assert.equal(res.status, 204);
     assert.equal(res.headers.get('access-control-allow-methods').includes('DELETE'), true);
+  });
+
+  await t('cross-origin request is refused before it can write', async () => {
+    const marker = 'cross-origin-should-not-land';
+    const res = await fetch(`${BASE}/api/notes`, {
+      method: 'POST',
+      headers: { Origin: 'http://evil.example', 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ text: marker }),
+    });
+    assert.equal(res.status, 403);
+    assert.equal(res.headers.get('access-control-allow-origin'), null);
+    const pre = await fetch(`${BASE}/api/health`, { method: 'OPTIONS', headers: { Origin: 'http://evil.example' } });
+    assert.equal(pre.status, 403);
+    const { json } = await j('GET', '/api/notes', null, 200);
+    assert.equal(JSON.stringify(json).includes(marker), false);
+  });
+
+  await t('own UI origin is allowed and echoed', async () => {
+    const res = await fetch(`${BASE}/api/health`, { headers: { Origin: BASE } });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('access-control-allow-origin'), BASE);
   });
 
   let projA, projB;

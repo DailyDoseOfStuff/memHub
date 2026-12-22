@@ -47,11 +47,19 @@ pub struct App {
     layout_bin_cache: Mutex<HashMap<String, LayoutCacheEntry>>,
     web_dir: PathBuf,
     started: Instant,
+    /// Browser origins allowed to call the API. Requests without an Origin
+    /// header (CLI, curl, agents) are not browser requests and pass.
+    allowed_origins: Vec<String>,
+    /// Per-install secret required by `POST /api/exec`.
+    auth_token: String,
 }
 
 impl App {
-    pub fn new(mgr: Arc<Manager>) -> Arc<Self> {
+    pub fn new(mgr: Arc<Manager>, bind: &str, port: u16) -> Arc<Self> {
+        let auth_token = load_or_create_token(&mgr.data_dir);
         Arc::new(App {
+            allowed_origins: allowed_origins(bind, port),
+            auth_token,
             mgr,
             cache: Mutex::new(HashMap::new()),
             graph_bin_cache: Mutex::new(HashMap::new()),
@@ -74,11 +82,26 @@ impl App {
             .to_string();
         let query = parse_query(raw_query);
 
+        // Cross-site pages must not reach the API: a browser always sends
+        // Origin on cross-origin fetches and form posts.
+        if let Some(origin) = request_header(&req, "Origin") {
+            if !self.allowed_origins.iter().any(|o| o.eq_ignore_ascii_case(&origin)) {
+                let resp = Response::from_data(&b"{\"error\":\"origin not allowed\"}"[..])
+                    .with_status_code(403)
+                    .with_header(
+                        Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..])
+                            .unwrap(),
+                    );
+                let _ = req.respond(resp);
+                return;
+            }
+        }
+
         if method == Method::Options {
             let resp = Response::from_data(Vec::new())
-                .with_status_code(204)
-                .with_header(cors_origin());
-            let _ = req.respond(with_cors(resp));
+                .with_status_code(204);
+            let resp = with_cors(resp, &req);
+            let _ = req.respond(resp);
             return;
         }
 
@@ -88,6 +111,15 @@ impl App {
             } else {
                 let _ = respond_json(req, 405, json!({ "error": "method not allowed" }));
             }
+            return;
+        }
+
+        if path == "/api/exec" && !self.authorized(&req) {
+            let _ = respond_json(
+                req,
+                401,
+                json!({ "error": "exec needs the install token: Authorization: Bearer <token> (see the auth-token file in the data folder)" }),
+            );
             return;
         }
 
@@ -146,6 +178,16 @@ impl App {
             }
         }
         let _ = stop;
+    }
+
+    fn authorized(&self, req: &Request) -> bool {
+        let given = request_header(req, "Authorization")
+            .and_then(|v| v.strip_prefix("Bearer ").map(|t| t.trim().to_string()))
+            .or_else(|| request_header(req, "X-MemHub-Token"));
+        match given {
+            Some(t) => constant_time_eq(t.as_bytes(), self.auth_token.as_bytes()),
+            None => false,
+        }
     }
 
     fn route(
@@ -1095,9 +1137,9 @@ impl App {
                     format!("attachment; filename=\"memhub-graph.{}\"", ext).as_bytes(),
                 )
                 .unwrap(),
-            )
-            .with_header(cors_origin());
-        req.respond(with_cors(resp))
+            );
+        let resp = with_cors(resp, &req);
+        req.respond(resp)
     }
 
     fn cache_and_respond_layout(
@@ -1172,9 +1214,9 @@ impl App {
         };
         let mime = mime_for(rel);
         let resp = Response::from_data(data)
-            .with_header(Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()).unwrap())
-            .with_header(cors_origin());
-        let _ = req.respond(with_cors(resp));
+            .with_header(Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()).unwrap());
+        let resp = with_cors(resp, &req);
+        let _ = req.respond(resp);
         Ok(())
     }
 
@@ -1654,13 +1696,93 @@ fn encode_layout_bin(g: &GraphStore, ready: bool) -> Vec<u8> {
     out
 }
 
-fn cors_origin() -> Header {
-    Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap()
+fn allowed_origins(bind: &str, port: u16) -> Vec<String> {
+    let mut out: Vec<String> = ["localhost", "127.0.0.1", "[::1]"]
+        .iter()
+        .map(|h| format!("http://{}:{}", h, port))
+        .collect();
+    if !matches!(bind, "127.0.0.1" | "localhost" | "0.0.0.0" | "::" | "::1") {
+        out.push(format!("http://{}:{}", bind, port));
+    }
+    // Extra origins, e.g. a LAN address when bound to 0.0.0.0.
+    if let Ok(extra) = std::env::var("MEMHUB_ALLOWED_ORIGINS") {
+        out.extend(extra.split(',').map(|o| o.trim().trim_end_matches('/').to_string()).filter(|o| !o.is_empty()));
+    }
+    out
 }
 
-fn with_cors(resp: Response<Cursor<Vec<u8>>>) -> Response<Cursor<Vec<u8>>> {
+/// `MEMHUB_TOKEN`, else `<data>/auth-token`, created on first run.
+pub fn load_or_create_token(data_dir: &Path) -> String {
+    if let Ok(t) = std::env::var("MEMHUB_TOKEN") {
+        if !t.trim().is_empty() {
+            return t.trim().to_string();
+        }
+    }
+    let file = data_dir.join("auth-token");
+    if let Ok(t) = std::fs::read_to_string(&file) {
+        if !t.trim().is_empty() {
+            return t.trim().to_string();
+        }
+    }
+    let token = random_hex(32);
+    let _ = std::fs::create_dir_all(data_dir);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&file).and_then(|mut f| f.write_all(token.as_bytes())) {
+        Ok(()) => token,
+        // Unwritable data folder: token lives only for this run, exec stays locked to callers that set MEMHUB_TOKEN.
+        Err(e) => {
+            eprintln!("[memhub] could not write {}: {}", file.display(), e);
+            token
+        }
+    }
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    let from_os = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok();
+    if !from_os {
+        // No /dev/urandom (Windows): RandomState keys come from the OS RNG.
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in buf.chunks_mut(8) {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+            let v = h.finish().to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+    }
+    buf.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn request_header(req: &Request, name: &'static str) -> Option<String> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.as_str().trim().to_string())
+}
+
+/// Allowed origin for this request. `handle` rejects any other Origin before a
+/// response is built, so echoing the request's Origin here never widens access.
+fn with_cors(resp: Response<Cursor<Vec<u8>>>, req: &Request) -> Response<Cursor<Vec<u8>>> {
+    let resp = match request_header(req, "Origin") {
+        Some(o) => resp
+            .with_header(Header::from_bytes(&b"Access-Control-Allow-Origin"[..], o.as_bytes()).unwrap())
+            .with_header(Header::from_bytes(&b"Vary"[..], &b"Origin"[..]).unwrap()),
+        None => resp,
+    };
     resp.with_header(Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET,POST,DELETE,OPTIONS"[..]).unwrap())
-        .with_header(Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type, X-MemHub-Graph"[..]).unwrap())
+        .with_header(Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type, X-MemHub-Graph, Authorization, X-MemHub-Token"[..]).unwrap())
 }
 
 fn respond_json(req: Request, code: u16, value: Value) -> std::io::Result<()> {
@@ -1670,9 +1792,9 @@ fn respond_json(req: Request, code: u16, value: Value) -> std::io::Result<()> {
         .with_header(
             Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..])
                 .unwrap(),
-        )
-        .with_header(cors_origin());
-    req.respond(with_cors(resp))
+        );
+    let resp = with_cors(resp, &req);
+    req.respond(resp)
 }
 
 fn respond_bytes(req: Request, code: u16, body: &[u8], gzip: bool) -> std::io::Result<()> {
@@ -1689,14 +1811,14 @@ fn respond_bytes_ct(
     let mut resp = Response::from_data(body.to_vec())
         .with_status_code(code)
         .with_header(Header::from_bytes(&b"Content-Type"[..], content_type).unwrap())
-        .with_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap())
-        .with_header(cors_origin());
+        .with_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap());
     if gzip {
         resp = resp.with_header(
             Header::from_bytes(&b"Content-Encoding"[..], &b"gzip"[..]).unwrap(),
         );
     }
-    req.respond(with_cors(resp))
+    let resp = with_cors(resp, &req);
+    req.respond(resp)
 }
 
 fn mime_for(path: &str) -> String {
@@ -1740,7 +1862,7 @@ fn web_dir() -> PathBuf {
 pub fn serve(mgr: Arc<Manager>, bind: &str, port: u16) -> Result<(), String> {
     let addr = format!("{}:{}", bind, port);
     let server = Arc::new(Server::http(&addr).map_err(|e| format!("bind {}: {}", addr, e))?);
-    let app = App::new(mgr.clone());
+    let app = App::new(mgr.clone(), bind, port);
     let stop = Arc::new(AtomicBool::new(false));
 
     {

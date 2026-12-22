@@ -6,7 +6,7 @@ State of `master` at `26e77ed`. Ordered by priority.
 
 - [ ] Harden the HTTP API in both servers (`rust/src/http.rs`, `server/src/`): require a per-install auth token on `/api/*`, validate `Host` and `Origin`, drop the wildcard CORS header, and require `Content-Type: application/json` on writes.
 - [ ] Make command execution over HTTP opt-in and off by default.
-- [ ] Add tests that prove unauthenticated and cross-origin requests are rejected.
+- [x] Add tests that prove unauthenticated and cross-origin requests are rejected (`rust/tests/integration.rs`, `test.js`). Branch `claude/secure-http-api`: `/api/exec` needs the install token, foreign origins get 403, wildcard CORS removed in both servers. Still open: token on all of `/api/*`, `Host` validation, JSON-only writes.
 - [ ] Do not run `memhubd serve` or `npm start` on a machine used for web browsing until the items above are done.
 - [ ] Merge the lost-writes fix (PR 1) or close it with proof the bug is gone. Add a restart-and-reload persistence test.
 - [ ] Protect `master`: pull request required, no force pushes, required checks.

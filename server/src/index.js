@@ -29,6 +29,18 @@ async function backfillVectors() {
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
+  // Cross-site pages must not reach the API: browsers always send Origin on
+  // cross-origin fetches and form posts. No Origin = CLI/agent, allowed.
+  const origin = req.headers.origin;
+  if (origin) {
+    if (!ALLOWED_ORIGINS.has(origin.replace(/\/$/, '').toLowerCase())) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'origin not allowed' }));
+      return;
+    }
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
   if (url.pathname.startsWith('/api/')) {
     api.handle(req, res, url).catch((err) => {
       if (!res.headersSent) {
@@ -50,6 +62,13 @@ store.load();
 // Default bind: loopback only (local-by-design). Containers set MEMHUB_BIND=0.0.0.0.
 const BIND = process.env.MEMHUB_BIND || '127.0.0.1';
 const PORT = process.env.MEMHUB_PORT || 4777;
+const ALLOWED_ORIGINS = new Set(
+  ['localhost', '127.0.0.1', '[::1]']
+    .map((h) => `http://${h}:${PORT}`)
+    .concat(['127.0.0.1', 'localhost', '0.0.0.0', '::', '::1'].includes(BIND) ? [] : [`http://${BIND}:${PORT}`])
+    .concat((process.env.MEMHUB_ALLOWED_ORIGINS || '').split(',').map((o) => o.trim().replace(/\/$/, '')).filter(Boolean))
+    .map((o) => o.toLowerCase()),
+);
 server.on('error', (err) => {
   console.error(`[memhub] ${err.code || 'error'}: ${err.message}`);
   process.exit(1);

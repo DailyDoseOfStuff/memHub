@@ -252,6 +252,8 @@ By default, data is stored in `~/.memhub-graph/` (or `server/data/` when present
 | `MEMHUB_NO_EMBED` | unset | Set to `1` to disable local embeddings (lexical-only mode) |
 | `MEMHUB_URL` | `http://127.0.0.1:4777` | Target hub URL for CLI tools and token ledger sync |
 | `MEMHUB_AGENT` | unset | Agent label for per-harness token-savings rollups |
+| `MEMHUB_TOKEN` | `<data>/auth-token` | Install token required by `POST /api/exec` (`Authorization: Bearer <token>`). The Rust server creates the file on first run |
+| `MEMHUB_ALLOWED_ORIGINS` | unset | Extra browser origins allowed to call the API, comma-separated. `http://localhost:<port>` and `http://127.0.0.1:<port>` are always allowed; other origins get 403 |
 
 ---
 

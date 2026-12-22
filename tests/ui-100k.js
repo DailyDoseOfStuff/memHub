@@ -43,10 +43,10 @@ function freePort() {
   });
 }
 
-function req(port, method, urlPath, body) {
+function req(port, method, urlPath, body, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const payload = body !== undefined ? Buffer.from(JSON.stringify(body)) : null;
-    const headers = payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {};
+    const headers = { ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {}), ...extraHeaders };
     const r = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
@@ -62,8 +62,8 @@ function req(port, method, urlPath, body) {
   });
 }
 
-async function reqJson(port, method, urlPath, body) {
-  const r = await req(port, method, urlPath, body);
+async function reqJson(port, method, urlPath, body, extraHeaders) {
+  const r = await req(port, method, urlPath, body, extraHeaders);
   return { status: r.status, headers: r.headers, data: JSON.parse(r.buf.toString('utf8')) };
 }
 
@@ -405,7 +405,7 @@ async function testLiveServerBinaryAndLedger() {
       maxTokens: 300,
       session: 'http-exec',
       agent: 'tester',
-    });
+    }, { Authorization: `Bearer ${fs.readFileSync(path.join(dataDir, 'auth-token'), 'utf8').trim()}` });
     assert.strictEqual(ex.status, 200);
     assert(ex.data.output.includes('ERROR: critical boom'), `exec output missing error marker: ${JSON.stringify(ex.data)}`);
     assert(ex.data.stats.savedTokens > 0);

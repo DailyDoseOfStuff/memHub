@@ -183,3 +183,96 @@ fn mcp_initialize_lists_tools_and_calls_them() {
         .unwrap()
         .contains("default"));
 }
+
+// ---- HTTP API security: exec needs the install token, foreign origins are refused ----
+
+fn http_raw(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+    use std::io::Read;
+    let mut s = match std::net::TcpStream::connect(("127.0.0.1", port)) {
+        Ok(s) => s,
+        Err(_) => return (0, String::new()),
+    };
+    let mut req = format!(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        method,
+        path,
+        port,
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    s.write_all(req.as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    let status = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, out)
+}
+
+#[test]
+fn http_exec_refuses_unauthenticated_and_cross_origin_requests() {
+    let dir = temp_dir("httpsec");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let exe = env!("CARGO_BIN_EXE_memhubd");
+    let mut child = Command::new(exe)
+        .args(["serve", "--port", &port.to_string(), "--data"])
+        .arg(&dir)
+        .env_remove("MEMHUB_TOKEN")
+        .env_remove("MEMHUB_ALLOWED_ORIGINS")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn memhubd serve");
+
+    let start = std::time::Instant::now();
+    while http_raw(port, "GET", "/api/health", &[], "").0 != 200 {
+        assert!(start.elapsed().as_secs() < 15, "server did not start");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    let marker = dir.join("exec-ran");
+    let body = json!({ "command": "echo hi > exec-ran", "cwd": dir.to_string_lossy() }).to_string();
+    let token = std::fs::read_to_string(dir.join("auth-token")).expect("token file").trim().to_string();
+    let bearer = format!("Bearer {}", token);
+    let own = format!("http://127.0.0.1:{}", port);
+
+    // A page on another site: refused before anything runs, no CORS grant.
+    let (code, raw) = http_raw(
+        port,
+        "POST",
+        "/api/exec",
+        &[("Origin", "http://evil.example"), ("Content-Type", "text/plain")],
+        &body,
+    );
+    assert_eq!(code, 403, "{}", raw);
+    assert!(!raw.to_ascii_lowercase().contains("access-control-allow-origin"), "{}", raw);
+    // Even with a stolen token, a foreign origin is refused.
+    let (code, _) = http_raw(port, "POST", "/api/exec", &[("Origin", "http://evil.example"), ("Authorization", &bearer)], &body);
+    assert_eq!(code, 403);
+    // Preflight from a foreign origin is refused too.
+    let (code, _) = http_raw(port, "OPTIONS", "/api/exec", &[("Origin", "http://evil.example")], "");
+    assert_eq!(code, 403);
+    // No token, from the app's own origin or no origin at all: refused.
+    let (code, _) = http_raw(port, "POST", "/api/exec", &[("Origin", &own)], &body);
+    assert_eq!(code, 401);
+    let (code, _) = http_raw(port, "POST", "/api/exec", &[("Authorization", "Bearer wrong")], &body);
+    assert_eq!(code, 401);
+    assert!(!marker.exists(), "exec ran without auth");
+
+    // The app's own UI origin still reads the API, and the grant names that origin, not "*".
+    let (code, raw) = http_raw(port, "GET", "/api/health", &[("Origin", &own)], "");
+    assert_eq!(code, 200);
+    let lower = raw.to_ascii_lowercase();
+    assert!(lower.contains(&format!("access-control-allow-origin: {}", own)), "{}", raw);
+    assert!(!lower.contains("access-control-allow-origin: *"), "{}", raw);
+
+    // With the install token, exec works.
+    let (code, raw) = http_raw(port, "POST", "/api/exec", &[("Authorization", &bearer)], &body);
+    assert_eq!(code, 200, "{}", raw);
+    assert!(marker.exists(), "exec with token did not run");
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
