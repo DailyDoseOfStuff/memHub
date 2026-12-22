@@ -199,6 +199,7 @@ impl StoreData {
 
 pub const NODE_TYPES: &[&str] = &[
     "project",
+    "folder",
     "file",
     "concept",
     "person",

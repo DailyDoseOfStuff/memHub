@@ -74,107 +74,105 @@ function mergeVsCodeEntry(file, entry) {
   return true;
 }
 
-function mergeCodexToml(file, mcpPath) {
+function mcpLaunchSpec() {
+  const rustBin = engine.rustBinary();
+  if (rustBin) return { command: rustBin, args: ['mcp'], engine: 'rust' };
+  return { command: 'node', args: [MCP], engine: 'node' };
+}
+
+function mergeCodexToml(file, spec) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   let toml = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
   // drop any previous memhub block, then append the fresh one
   toml = toml.replace(/\[mcp_servers\.memhub\][\s\S]*?(?=\r?\n\[|\s*$)/, '').trimEnd();
-  const block = `[mcp_servers.memhub]\ncommand = "node"\nargs = ["${mcpPath.replace(/\\/g, '/')}"]\n`;
+  const cmd = spec.command.replace(/\\/g, '/');
+  const args = spec.args.map((a) => `"${a.replace(/\\/g, '/')}"`).join(', ');
+  const dataDir = DATA_DIR.replace(/\\/g, '/');
+  const block = `[mcp_servers.memhub]\ncommand = "${cmd}"\nargs = [${args}]\nenv = { MEMHUB_AGENT = "codex", MEMHUB_DATA = "${dataDir}" }\n`;
   toml = toml ? toml + '\n\n' + block : block;
   fs.writeFileSync(file, toml);
 }
 
 // ---------- per-tool wiring ----------
 
+function mcpEntry(agent) {
+  const spec = mcpLaunchSpec();
+  return {
+    command: spec.command,
+    args: spec.args,
+    env: { MEMHUB_AGENT: agent, MEMHUB_DATA: DATA_DIR },
+  };
+}
+
 const TOOLS = {
   'claude-desktop'() {
     const file = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Claude', 'claude_desktop_config.json');
-    const ok = mergeMcpEntry(file, 'memhub', {
-      command: 'node',
-      args: [MCP],
-      env: { MEMHUB_AGENT: 'claude-desktop' },
-    });
+    const ok = mergeMcpEntry(file, 'memhub', mcpEntry('claude-desktop'));
     console.log(`=> Claude Desktop: ${file}${ok ? '' : ' (skipped)'}`);
     return ok;
   },
   'claude-code'() {
-    console.log('=> Claude Code: claude mcp add memHub (user scope)');
-    const res = spawnSync('claude', ['mcp', 'add', 'memHub', '-s', 'user', '--', 'node', MCP], {
-      stdio: 'inherit',
-      shell: process.platform === 'win32',
-    });
-    if (res.error || res.status !== 0) {
-      console.error('   claude CLI not found or failed - wire manually:');
-      console.error(`   claude mcp add memHub -s user -- node "${MCP}"`);
-      return false;
-    }
+    const file = path.join(os.homedir(), '.claude.json');
+    const ok = mergeMcpEntry(file, 'memhub', { type: 'stdio', ...mcpEntry('claude-code') });
+    console.log(`=> Claude Code: ${file}${ok ? '' : ' (skipped)'}`);
     if (require(path.join(ROOT, 'tools', 'update.js')).enableClaudeAutoUpdate()) console.log('   plugin marketplace auto-update enabled');
-    return true;
+    return ok;
   },
   cursor() {
     const file = path.join(os.homedir(), '.cursor', 'mcp.json');
-    const ok = mergeMcpEntry(file, 'memhub', {
-      command: 'node',
-      args: [MCP],
-      env: { MEMHUB_AGENT: 'cursor' },
-    });
+    const ok = mergeMcpEntry(file, 'memhub', mcpEntry('cursor'));
     console.log(`=> Cursor: ${file}${ok ? '' : ' (skipped)'}`);
     return ok;
   },
   opencode() {
     const file = path.join(os.homedir(), '.config', 'opencode', 'opencode.json');
+    const spec = mcpLaunchSpec();
     const ok = mergeOpenCodeEntry(file, {
       type: 'local',
       enabled: true,
-      command: { command: 'node', args: [MCP] },
+      command: [spec.command, ...spec.args],
+      environment: { MEMHUB_AGENT: 'opencode', MEMHUB_DATA: DATA_DIR },
     });
     console.log(`=> opencode: ${file}${ok ? '' : ' (skipped)'}`);
     return ok;
   },
   codex() {
     const file = path.join(os.homedir(), '.codex', 'config.toml');
-    mergeCodexToml(file, MCP);
+    mergeCodexToml(file, mcpLaunchSpec());
     console.log(`=> Codex CLI: ${file}`);
     return true;
   },
   gemini() {
     const file = path.join(os.homedir(), '.gemini', 'settings.json');
-    const ok = mergeMcpEntry(file, 'memhub', {
-      command: 'node',
-      args: [MCP],
-      env: { MEMHUB_AGENT: 'gemini-cli' },
-    });
+    const ok = mergeMcpEntry(file, 'memhub', mcpEntry('gemini-cli'));
     console.log(`=> Gemini CLI: ${file}${ok ? '' : ' (skipped)'}`);
     return ok;
   },
   antigravity() {
-    const file = path.join(os.homedir(), '.gemini', 'antigravity-ide', 'mcp_config.json');
-    const ok = mergeMcpEntry(file, 'memhub', {
-      command: 'node',
-      args: [MCP],
-      env: { MEMHUB_AGENT: 'antigravity' },
-    });
-    console.log(`=> Antigravity IDE: ${file}${ok ? '' : ' (skipped)'}`);
-    return ok;
+    const files = [
+      path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json'),
+      path.join(os.homedir(), '.gemini', 'antigravity-ide', 'mcp_config.json'),
+    ];
+    let okAll = true;
+    for (const file of files) {
+      const ok = mergeMcpEntry(file, 'memhub', mcpEntry('antigravity'));
+      console.log(`=> Antigravity: ${file}${ok ? '' : ' (skipped)'}`);
+      okAll = okAll && ok;
+    }
+    return okAll;
   },
   vscode() {
     const file = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Code', 'User', 'mcp.json');
     const ok = mergeVsCodeEntry(file, {
       transport: 'stdio',
-      command: 'node',
-      args: [MCP],
-      env: { MEMHUB_AGENT: 'vscode' },
+      ...mcpEntry('vscode'),
     });
     console.log(`=> VS Code (Copilot): ${file}${ok ? '' : ' (skipped)'}`);
     return ok;
   },
   copilot() {
     const file = path.join(os.homedir(), '.copilot', 'config.json');
-    const ok = mergeMcpEntry(file, 'memhub', {
-      command: 'node',
-      args: [MCP],
-      env: { MEMHUB_AGENT: 'copilot-cli' },
-    });
+    const ok = mergeMcpEntry(file, 'memhub', mcpEntry('copilot-cli'));
     console.log(`=> Copilot CLI: ${file}${ok ? '' : ' (skipped)'}`);
     return ok;
   },
@@ -190,7 +188,8 @@ function runSetup(argv) {
   }
   const names = only ? only.filter((n) => TOOLS[n]) : Object.keys(TOOLS);
   if (dryRun) {
-    console.log(`(dry-run) would wire: ${names.join(', ')}\n   mcp path: ${MCP}\n   data dir: ${DATA_DIR}`);
+    const spec = mcpLaunchSpec();
+    console.log(`(dry-run) would wire: ${names.join(', ')}\n   engine: ${spec.engine}\n   command: ${spec.command} ${spec.args.join(' ')}\n   data dir: ${DATA_DIR}`);
     return;
   }
   let ok = 0;
@@ -255,6 +254,13 @@ function runExport(args) {
   }
 }
 
+function delegateRust(command, args) {
+  const res = engine.delegateSync(command, args);
+  if (!res) return false;
+  process.exitCode = res.status == null ? 0 : res.status;
+  return true;
+}
+
 // ---------- dispatch ----------
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -263,14 +269,34 @@ switch (cmd || 'serve') {
   case 'serve':
   case 'start':
   case 'web':
-    if (engine.delegateSync('serve', rest)) break;
+    if (delegateRust('serve', rest)) break;
     require(path.join(ROOT, 'server', 'src', 'index.js'));
     break;
   case 'mcp':
+    if (delegateRust('mcp', rest)) break;
     require(MCP);
     break;
   case 'update':
     require(path.join(ROOT, 'tools', 'update.js')).main(['--force']);
+    break;
+  case 'run':
+  case 'exec':
+    if (!delegateRust('run', rest)) {
+      console.error('run/exec requires the Rust engine (rust/target/release/memhubd)');
+      process.exitCode = 1;
+    }
+    break;
+  case 'compact':
+    if (!delegateRust('compact', rest)) {
+      console.error('compact requires the Rust engine (rust/target/release/memhubd)');
+      process.exitCode = 1;
+    }
+    break;
+  case 'tokens':
+    if (!delegateRust('tokens', rest)) {
+      console.error('tokens requires the Rust engine (rust/target/release/memhubd)');
+      process.exitCode = 1;
+    }
     break;
   case 'setup':
     runSetup(rest);
@@ -297,6 +323,7 @@ switch (cmd || 'serve') {
     console.log(DATA_DIR);
     break;
   case 'analyze':
+    if (delegateRust('analyze', rest)) break;
     graphTools(rest, (s, a) => a.summary(s, {
       god: optValue(rest, '--god', 10),
       communities: optValue(rest, '--communities', 20),
@@ -306,23 +333,28 @@ switch (cmd || 'serve') {
     break;
   case 'god':
   case 'hubs':
+    if (delegateRust('god', rest)) break;
     graphTools(rest, (s, a) => a.godNodes(s, optValue(rest, '--limit', 20)));
     break;
   case 'communities':
+    if (delegateRust('communities', rest)) break;
     graphTools(rest, (s, a) => a.communities(s, optValue(rest, '--limit', 50)));
     break;
   case 'path': {
+    if (delegateRust('path', rest)) break;
     if (rest.length < 2) { console.error('usage: memhub path <from> <to>'); process.exitCode = 1; break; }
     graphTools(rest, (s, a) => a.shortestPath(s, rest[0], rest[1]));
     break;
   }
   case 'explain': {
+    if (delegateRust('explain', rest)) break;
     if (!rest[0]) { console.error('usage: memhub explain <id-or-label>'); process.exitCode = 1; break; }
     graphTools(rest, (s, a) => a.explain(s, rest[0]));
     break;
   }
   case 'scope':
   case 'query': {
+    if (delegateRust('query', rest)) break;
     const positional = [];
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === '--limit' || rest[i] === '--hops') { i++; continue; }
@@ -338,16 +370,15 @@ switch (cmd || 'serve') {
     break;
   }
   case 'export':
+    if (delegateRust('export', rest)) break;
     runExport(rest);
     break;
   case 'graphs': {
-    const res = engine.delegateSync('graphs', rest);
-    if (!res) console.log('graphs require the Rust engine (rust/target/release/memhubd)');
+    if (!delegateRust('graphs', rest)) console.log('graphs require the Rust engine (rust/target/release/memhubd)');
     break;
   }
   case 'recompute-layout': {
-    const res = engine.delegateSync('recompute-layout', rest);
-    if (!res) console.log('recompute-layout requires the Rust engine (rust/target/release/memhubd)');
+    if (!delegateRust('recompute-layout', rest)) console.log('recompute-layout requires the Rust engine (rust/target/release/memhubd)');
     break;
   }
   case 'help':
@@ -357,7 +388,10 @@ switch (cmd || 'serve') {
       'memHub - cross-model memory and knowledge-graph hub',
       '',
       '  memhub serve            web UI + REST API on http://127.0.0.1:4777',
-      '  memhub mcp              MCP stdio server (what agents run)',
+      '  memhub mcp              MCP stdio server (Rust-backed; JS fallback)',
+      '  memhub run <cmd...>     run terminal command with Rust output compaction',
+      '  memhub compact          compact stdin terminal output with Rust compactor',
+      '  memhub tokens           show global token savings (recall + terminal)',
       '  memhub graphs           list isolated per-project graphs',
       '  memhub recompute-layout force a deterministic layout rebuild',
       '  memhub setup            wire MCP into Claude Desktop/Code, Cursor,',

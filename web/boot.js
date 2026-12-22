@@ -1,7 +1,7 @@
 /* Boot order matters: the 3d-force-graph UMD bundle uses window.THREE when it
    is present and only falls back to its inlined three subset otherwise. We load
-   the full three module first so batching (InstancedMesh + LineSegments) is
-   available across all graph sizes. */
+   the full three module first so GPU SDF Points + tier-sorted LineSegments
+   batching is available across all graph sizes. */
 (function () {
   'use strict';
 

@@ -63,11 +63,14 @@ pub fn search(g: &GraphStore, q: &str, limit: Option<i64>) -> Vec<Value> {
     let now = now_ms() as i64;
     let mut results: Vec<Value> = Vec::new();
     for node in g.data.nodes.values() {
-        let ll = g
-            .lower_label
-            .get(&node.id)
-            .cloned()
-            .unwrap_or_else(|| node.label.to_lowercase());
+        let owned_lower;
+        let ll: &str = match g.lower_label.get(&node.id) {
+            Some(s) => s.as_str(),
+            None => {
+                owned_lower = node.label.to_lowercase();
+                owned_lower.as_str()
+            }
+        };
         let mut score: f64 = 0.0;
         for w in &words {
             if ll == *w {
@@ -106,19 +109,17 @@ pub fn search(g: &GraphStore, q: &str, limit: Option<i64>) -> Vec<Value> {
         if score > 0.0 {
             let degree = g.degree.get(&node.id).copied().unwrap_or(0) as f64;
             score += (1.0 + degree).log2().min(8.0);
-        }
-        let ts = parse_time(&node.updated_at)
-            .or_else(|| parse_time(&node.created_at))
-            .unwrap_or(0);
-        if ts > 0 {
-            let age = now - ts;
-            if age < 86_400_000 {
-                score += 10.0;
-            } else if age < 7 * 86_400_000 {
-                score += 5.0;
+            let ts = parse_time(&node.updated_at)
+                .or_else(|| parse_time(&node.created_at))
+                .unwrap_or(0);
+            if ts > 0 {
+                let age = now - ts;
+                if age < 86_400_000 {
+                    score += 10.0;
+                } else if age < 7 * 86_400_000 {
+                    score += 5.0;
+                }
             }
-        }
-        if score > 0.0 {
             results.push(json!({
                 "id": node.id,
                 "label": node.label,
@@ -277,30 +278,31 @@ pub fn stats(g: &GraphStore) -> Value {
     for n in g.data.nodes.values() {
         *by_type.entry(n.kind.clone()).or_insert(0) += 1;
     }
-    let mut top: Vec<Value> = g
+    let mut ranked: Vec<(&Node, usize)> = g
         .data
         .nodes
         .values()
-        .map(|n| {
+        .map(|n| (n, g.degree.get(&n.id).copied().unwrap_or(0)))
+        .collect();
+    let cmp_top = |a: &(&Node, usize), b: &(&Node, usize)| {
+        b.1.cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id))
+    };
+    if ranked.len() > 10 {
+        ranked.select_nth_unstable_by(9, cmp_top);
+        ranked.truncate(10);
+    }
+    ranked.sort_by(cmp_top);
+    let top: Vec<Value> = ranked
+        .into_iter()
+        .map(|(n, deg)| {
             json!({
                 "id": n.id,
                 "label": n.label,
                 "type": n.kind,
-                "degree": g.degree.get(&n.id).copied().unwrap_or(0),
+                "degree": deg,
             })
         })
         .collect();
-    top.sort_by(|a, b| {
-        let da = a["degree"].as_u64().unwrap_or(0);
-        let db = b["degree"].as_u64().unwrap_or(0);
-        db.cmp(&da).then_with(|| {
-            a["id"]
-                .as_str()
-                .unwrap_or("")
-                .cmp(b["id"].as_str().unwrap_or(""))
-        })
-    });
-    top.truncate(10);
     json!({
         "nodes": g.data.nodes.len(),
         "edges": g.data.edges.len(),
@@ -312,6 +314,7 @@ pub fn stats(g: &GraphStore) -> Value {
 
 const TYPE_PURPOSE: &[(&str, &str)] = &[
     ("project", "core of a project galaxy — its branches point to the files and concepts it holds"),
+    ("folder", "Holds a directory grouping files and subfolders inside a project"),
     ("file", "Holds a file: its saved context lives in the attached notes and meta"),
     ("function", "Holds a function or class found by the codegraph importer, linked to its file and the files that use it"),
     ("variable", "Holds a module-level variable or constant found by the codegraph importer, linked to its file and the files that use it"),
@@ -427,11 +430,27 @@ fn full_node_block(g: &GraphStore, node: &Node) -> Value {
     })
 }
 
+fn header_cost(block: &Value) -> usize {
+    let Some(n) = block.get("node").filter(|v| v.is_object()) else {
+        return 16;
+    };
+    let id_len = n.get("id").and_then(|v| v.as_str()).map(|s| s.chars().count()).unwrap_or(0);
+    let type_len = n.get("type").and_then(|v| v.as_str()).map(|s| s.chars().count()).unwrap_or(0);
+    let label_len = n.get("label").and_then(|v| v.as_str()).map(|s| s.chars().count()).unwrap_or(0);
+    let mut chars = 36 + id_len + type_len + label_len;
+    if let Some(meta) = n.get("meta").and_then(|v| v.as_object()) {
+        if !meta.is_empty() {
+            chars += serde_json::to_string(meta).map(|s| s.chars().count()).unwrap_or(0) + 8;
+        }
+    }
+    chars.div_ceil(CHAR_TOKEN)
+}
+
 fn block_cost(block: &Value) -> usize {
-    let mut t = 16usize;
+    let mut t = header_cost(block);
     if let Some(notes) = block["notes"].as_array() {
         for n in notes {
-            t += est_tokens(n.as_str().unwrap_or("")) + 4;
+            t += est_tokens(n.as_str().unwrap_or("")) + 2;
         }
     }
     if let Some(nbs) = block["neighbors"].as_array() {
@@ -443,10 +462,10 @@ fn block_cost(block: &Value) -> usize {
 }
 
 fn notes_cost(block: &Value) -> usize {
-    let mut t = 16usize;
+    let mut t = header_cost(block);
     if let Some(notes) = block["notes"].as_array() {
         for n in notes {
-            t += est_tokens(n.as_str().unwrap_or("")) + 4;
+            t += est_tokens(n.as_str().unwrap_or("")) + 2;
         }
     }
     t
@@ -578,7 +597,7 @@ fn dedupe_labels(block: &mut Value, seen: &mut HashSet<String>) {
 
 fn header_only_fit(block: &mut Value, remaining: i64) {
     block["notes"] = json!([]);
-    let mut spent = 16i64;
+    let mut spent = header_cost(block) as i64;
     let mut keep = Vec::new();
     if let Some(nbs) = block["neighbors"].as_array() {
         for nb in nbs {
@@ -593,7 +612,8 @@ fn header_only_fit(block: &mut Value, remaining: i64) {
 }
 
 fn fit_block(block: &mut Value, max_tokens: i64, stats: &mut Map<String, Value>) -> bool {
-    if max_tokens < 48 {
+    let h_cost = header_cost(block) as i64;
+    if max_tokens < h_cost + 8 {
         return false;
     }
     loop {
@@ -610,7 +630,7 @@ fn fit_block(block: &mut Value, max_tokens: i64, stats: &mut Map<String, Value>)
     if notes_len == 1 && notes_cost(block) as i64 > max_tokens {
         let last = block["notes"][0].as_str().unwrap_or("").to_string();
         let cleaned = strip_marker(&last);
-        let (s, _) = slice_for_budget(&cleaned, ((max_tokens - 40).max(0) as usize) * CHAR_TOKEN);
+        let (s, _) = slice_for_budget(&cleaned, ((max_tokens - h_cost - 24).max(0) as usize) * CHAR_TOKEN);
         if s.trim().is_empty() {
             if let Some(a) = block["notes"].as_array_mut() {
                 a.pop();
@@ -628,7 +648,7 @@ fn fit_block(block: &mut Value, max_tokens: i64, stats: &mut Map<String, Value>)
     let mut keep = Vec::new();
     if let Some(nbs) = block["neighbors"].as_array() {
         for nb in nbs {
-            let c = est_tokens(nb.as_str().unwrap_or("")) as i64 + 5;
+            let c = est_tokens(nb.as_str().unwrap_or("")) as i64 + 2;
             if spent + c <= max_tokens {
                 keep.push(nb.clone());
                 spent += c;

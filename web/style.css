@@ -139,10 +139,10 @@ input, textarea, select { font: inherit; color: inherit; }
 .token-bar {
   position: relative;
   margin-left: 10px;
-  min-width: 150px;
-  max-width: 220px;
+  min-width: 170px;
+  max-width: 290px;
   height: 24px;
-  padding: 0 8px;
+  padding: 0 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--panel2);
@@ -150,7 +150,7 @@ input, textarea, select { font: inherit; color: inherit; }
   display: flex;
   align-items: center;
 }
-.token-bar:hover { border-color: var(--accent); }
+.token-bar:hover, .token-bar:focus-visible { border-color: var(--accent); outline: none; }
 #token-bar-fill {
   position: absolute;
   inset: 0 auto 0 0;
@@ -165,10 +165,13 @@ input, textarea, select { font: inherit; color: inherit; }
   font-size: 11px;
   letter-spacing: 0.02em;
   white-space: nowrap;
-  color: var(--text-dim, #9aa4b2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-dim, #c7d2fe);
 }
 #token-bar-label[data-sessions]::after {
   content: ' (' attr(data-sessions) ')';
+  color: var(--muted);
 }
 
 /* ---------- buttons ---------- */
@@ -574,13 +577,60 @@ input, textarea, select { font: inherit; color: inherit; }
 
 .modal {
   width: min(560px, 92vw);
-  max-height: 80vh;
+  max-height: 84vh;
   overflow-y: auto;
   background: var(--panel2);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 12px;
   padding: 18px;
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.72);
 }
+.modal.modal-wide {
+  width: min(780px, 94vw);
+}
+.dash-section-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin: 14px 0 8px;
+}
+.token-source-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.token-source-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.token-source-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.token-source-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.token-source-pct {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--cyan);
+}
+.token-source-meta {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.svbar .recall { background: var(--accent); }
+.svbar .terminal { background: var(--cyan); }
 .modal h2 { font-size: 15px; margin-bottom: 14px; }
 .modal .field { margin-bottom: 10px; }
 .modal .field label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
@@ -849,4 +899,30 @@ table.data sub-sess, .agent-group table.data { margin-top: 4px; }
   background: rgba(5, 7, 16, 0.84);
   backdrop-filter: blur(14px);
   cursor: pointer;
+}
+
+/* Disable continuous starfield drift & expensive canvas backdrop blurs on huge
+   graphs (>2.5k nodes) or active drags so 100k-node WebGL/2D stays 60fps. */
+#main.big-graph #starfield,
+#main.big-graph #starfield::before,
+#main.big-graph #starfield::after,
+#main.is-dragging #starfield,
+#main.is-dragging #starfield::before,
+#main.is-dragging #starfield::after {
+  animation: none !important;
+}
+#main.big-graph #library,
+#main.big-graph #sidebar,
+#main.big-graph #view-hud,
+#main.big-graph .float-pill,
+#main.big-graph #corner-right .token-bar,
+#main.big-graph #recents {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: rgba(6, 8, 18, 0.94);
+}
+@media (prefers-reduced-motion: reduce) {
+  #starfield, #starfield::before, #starfield::after {
+    animation: none !important;
+  }
 }

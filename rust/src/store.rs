@@ -122,6 +122,7 @@ impl GraphStore {
             layout_epoch: 0,
         };
         s.rebuild_indexes();
+        s.layout_dirty = s.data.layout.hash.is_none() || s.data.layout.positions.is_empty();
         s
     }
 
@@ -137,6 +138,10 @@ impl GraphStore {
         self.rev = self.rev.wrapping_add(1);
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
         self.layout_dirty = true;
+    }
+
+    pub fn bump_graph_only(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
     }
 
     pub fn rebuild_indexes(&mut self) {
@@ -579,7 +584,7 @@ impl GraphStore {
         }
         self.lower_note.insert(id.clone(), note.text.to_lowercase());
         self.append_log("note.create", json!(format!("{} ({})", note.id, note.model)));
-        self.bump();
+        self.bump_graph_only();
         self.dirty = true;
         self.json_dirty = true;
         Ok(note)
@@ -596,7 +601,7 @@ impl GraphStore {
         }
         self.lower_note.remove(id);
         self.append_log("note.delete", json!(id));
-        self.bump();
+        self.bump_graph_only();
         self.dirty = true;
         self.json_dirty = true;
         true

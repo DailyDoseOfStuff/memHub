@@ -1,12 +1,17 @@
 // HTTP surface. Same contract as v1 plus `?graph=<key>` scoping and
 // `GET /api/graphs`. Uses a small worker pool and per-revision response caches.
+use crate::analyze;
+use crate::compact::{self, CompactOptions};
 use crate::embed;
+use crate::exec::{self, ExecRequest};
+use crate::export;
 use crate::graph;
 use crate::layout_service;
 use crate::manager::{self, Manager};
 use crate::model::LayoutLink;
 use crate::registry::CUMULATIVE_KEY;
 use crate::store::{ApiError, GraphStore};
+use crate::tokens;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use percent_encoding::percent_decode_str;
@@ -37,7 +42,9 @@ struct LayoutCacheEntry {
 pub struct App {
     pub mgr: Arc<Manager>,
     cache: Mutex<HashMap<String, GraphCacheEntry>>,
+    graph_bin_cache: Mutex<HashMap<String, GraphCacheEntry>>,
     layout_cache: Mutex<HashMap<String, LayoutCacheEntry>>,
+    layout_bin_cache: Mutex<HashMap<String, LayoutCacheEntry>>,
     web_dir: PathBuf,
     started: Instant,
 }
@@ -47,7 +54,9 @@ impl App {
         Arc::new(App {
             mgr,
             cache: Mutex::new(HashMap::new()),
+            graph_bin_cache: Mutex::new(HashMap::new()),
             layout_cache: Mutex::new(HashMap::new()),
+            layout_bin_cache: Mutex::new(HashMap::new()),
             web_dir: web_dir(),
             started: Instant::now(),
         })
@@ -95,8 +104,23 @@ impl App {
             return;
         }
 
+        if method == Method::Get && path == "/api/graph.bin" {
+            let _ = self.respond_graph_bin(req, &query, &graph_key);
+            return;
+        }
+
         if method == Method::Get && path == "/api/layout" {
-            let _ = self.respond_layout(req, &graph_key);
+            let _ = self.respond_layout(req, &query, &graph_key);
+            return;
+        }
+
+        if method == Method::Get && path == "/api/layout.bin" {
+            let _ = self.respond_layout_bin(req, &query, &graph_key);
+            return;
+        }
+
+        if method == Method::Get && path == "/api/export" {
+            let _ = self.respond_export(req, &query, &graph_key);
             return;
         }
 
@@ -189,26 +213,158 @@ impl App {
         }
 
         if *method == Method::Get && path == "/api/tokens" {
-            let store = self.mgr.open(graph_key)?;
-            let g = store.read().map_err(|_| ApiError::new(500, "store lock"))?;
-            return Ok((200, g.token_usage()));
+            let scope = query.get("scope").map(|s| s.trim().to_ascii_lowercase());
+            if scope.as_deref() == Some("graph") {
+                let store = self.mgr.open(graph_key)?;
+                let g = store.read().map_err(|_| ApiError::new(500, "store lock"))?;
+                let mut v = g.token_usage();
+                v["scope"] = json!("graph");
+                v["graph"] = json!(g.key);
+                return Ok((200, v));
+            }
+            let ledger = tokens::load_global(&self.mgr.data_dir);
+            return Ok((200, tokens::usage_json(&ledger)));
         }
 
         if *method == Method::Post && path == "/api/tokens/record" {
             let session = body.get("session").and_then(|v| v.as_str());
             let agent = body.get("agent").and_then(|v| v.as_str());
-            let used = body.get("used").and_then(|v| v.as_u64()).unwrap_or(0);
-            let saved = body.get("saved").and_then(|v| v.as_u64()).unwrap_or(0);
+            let used = body.get("used").map(parse_u64_lenient).unwrap_or(0);
+            let saved = body.get("saved").map(parse_u64_lenient).unwrap_or(0);
+            let raw = body
+                .get("raw")
+                .map(parse_u64_lenient)
+                .unwrap_or_else(|| used.saturating_add(saved));
+            let source = body
+                .get("source")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("recall");
+            let norm_sess = normalize_session_key(session);
             let target = if graph_key == CUMULATIVE_KEY {
                 self.mgr.default_key.clone()
             } else {
                 graph_key.to_string()
             };
-            let sess = self.mgr.write(&target, |g| {
-                g.record_tokens(session, used, saved, agent);
-                Ok(g.data.tokens.sessions.get(session.unwrap_or("default")).cloned())
-            })?;
+            let ledger = tokens::record_global(
+                &self.mgr.data_dir,
+                source,
+                Some(&target),
+                Some(&norm_sess),
+                agent,
+                raw,
+                used,
+                saved,
+            )
+            .map_err(|e| ApiError::new(500, e))?;
+            if source.eq_ignore_ascii_case("recall") {
+                let _ = self.mgr.write(&target, |g| {
+                    g.record_tokens(Some(&norm_sess), used, saved, agent);
+                    Ok(())
+                })?;
+            }
+            let sess = ledger.sessions.get(&norm_sess).cloned();
             return Ok((200, json!({ "ok": true, "session": sess })));
+        }
+
+        if *method == Method::Post && path == "/api/exec" {
+            let command = require_str(body, "command")?.to_string();
+            let cwd = body
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let shell = body.get("shell").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let max_tokens = body
+                .get("maxTokens")
+                .or_else(|| body.get("max_tokens"))
+                .map(parse_u64_lenient)
+                .filter(|&n| n > 0)
+                .map(|n| n as usize)
+                .unwrap_or(1500);
+            let session = body.get("session").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let agent = body
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| std::env::var("MEMHUB_AGENT").ok())
+                .filter(|s| !s.trim().is_empty());
+            let save_raw = body
+                .get("saveRaw")
+                .or_else(|| body.get("save_raw"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let target = if graph_key == CUMULATIVE_KEY {
+                self.mgr.default_key.clone()
+            } else {
+                graph_key.to_string()
+            };
+            let res = exec::exec_command(
+                &self.mgr.data_dir,
+                &ExecRequest {
+                    command,
+                    cwd,
+                    shell,
+                    max_tokens,
+                    session,
+                    agent,
+                    graph: Some(target),
+                    save_raw,
+                },
+            )
+            .map_err(|e| ApiError::new(500, e))?;
+            return Ok((200, serde_json::to_value(res).unwrap_or_else(|_| json!({}))));
+        }
+
+        if *method == Method::Post && path == "/api/compact" {
+            let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let command = body.get("command").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let exit_code = body
+                .get("exitCode")
+                .or_else(|| body.get("exit_code"))
+                .and_then(|v| v.as_i64())
+                .map(|n| n as i32);
+            let max_tokens = body
+                .get("maxTokens")
+                .or_else(|| body.get("max_tokens"))
+                .map(parse_u64_lenient)
+                .filter(|&n| n > 0)
+                .map(|n| n as usize)
+                .unwrap_or(1500);
+            let session = body.get("session").and_then(|v| v.as_str());
+            let agent = body
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| std::env::var("MEMHUB_AGENT").ok())
+                .filter(|s| !s.trim().is_empty());
+            let res = compact::compact(
+                text,
+                &CompactOptions {
+                    command,
+                    exit_code,
+                    max_tokens,
+                    raw_log_path: None,
+                },
+            );
+            let target = if graph_key == CUMULATIVE_KEY {
+                self.mgr.default_key.clone()
+            } else {
+                graph_key.to_string()
+            };
+            let _ = tokens::record_global(
+                &self.mgr.data_dir,
+                "terminal",
+                Some(&target),
+                session,
+                agent.as_deref(),
+                res.stats.raw_tokens,
+                res.stats.used_tokens,
+                res.stats.saved_tokens,
+            );
+            return Ok((200, serde_json::to_value(res).unwrap_or_else(|_| json!({}))));
         }
 
         // ---- deterministic layout: handled before routing (raw gzip cache) ----
@@ -378,6 +534,16 @@ impl App {
                     g.record_tokens(session, used, saved, agent.as_deref());
                     Ok(())
                 })?;
+                let _ = tokens::record_global(
+                    &self.mgr.data_dir,
+                    "recall",
+                    Some(&target),
+                    session,
+                    agent.as_deref(),
+                    used.saturating_add(saved),
+                    used,
+                    saved,
+                );
                 return Ok((
                     200,
                     json!({
@@ -426,19 +592,94 @@ impl App {
             return Ok((200, json!({ "log": log })));
         }
 
-        // ---- graph intelligence and exports (JS reference engine only) ----
-        // The analysis functions are pure JS shared by REST, MCP and the CLI, so
-        // there is one implementation to keep correct. The Rust engine says so
-        // plainly instead of returning a bare 404 that looks like a bug.
-        if *method == Method::Get && is_js_only_path(path) {
-            return Ok((
-                501,
-                json!({
-                    "error": "not available on the Rust engine",
-                    "hint": "Run `memhub serve` with MEMHUB_ENGINE=node to serve this over HTTP, or use the `memhub analyze|god|communities|path|explain|query|export` CLI commands and the MCP tools, which read the store directly.",
-                    "path": path,
-                }),
-            ));
+        // ---- graph intelligence (native Rust analyze module) ----
+        if *method == Method::Get && path == "/api/god" {
+            let limit = query.get("limit").and_then(|s| s.parse::<usize>().ok());
+            let store = self.mgr.open(graph_key)?;
+            let g = store.read().map_err(|_| ApiError::new(500, "store lock"))?;
+            return Ok((200, json!({ "godNodes": analyze::god_nodes(&g, limit) })));
+        }
+        if *method == Method::Get && path == "/api/communities" {
+            let limit = query.get("limit").and_then(|s| s.parse::<usize>().ok());
+            let store = self.mgr.open(graph_key)?;
+            let g = store.read().map_err(|_| ApiError::new(500, "store lock"))?;
+            return Ok((200, json!({ "communities": analyze::communities(&g, limit) })));
+        }
+        if *method == Method::Get && path == "/api/surprising" {
+            let limit = query.get("limit").and_then(|s| s.parse::<usize>().ok());
+            let store = self.mgr.open(graph_key)?;
+            let g = store.read().map_err(|_| ApiError::new(500, "store lock"))?;
+            return Ok((200, json!({ "surprising": analyze::surprising_connections(&g, limit) })));
+        }
+        if *method == Method::Get && path == "/api/cycles" {
+            let limit = query.get("limit").and_then(|s| s.parse::<usize>().ok());
+            let store = self.mgr.open(graph_key)?;
+            let g = store.read().map_err(|_| ApiError::new(500, "store lock"))?;
+            return Ok((200, json!({ "cycles": analyze::find_import_cycles(&g, limit) })));
+        }
+        if *method == Method::Get && path == "/api/path" {
+            let from = query
+                .get("from")
+                .or_else(|| query.get("a"))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let to = query
+                .get("to")
+                .or_else(|| query.get("b"))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            if from.is_empty() || to.is_empty() {
+                return Err(ApiError::bad("missing from/to"));
+            }
+            let store = self.mgr.open(graph_key)?;
+            let g = store.read().map_err(|_| ApiError::new(500, "store lock"))?;
+            let r = analyze::shortest_path(&g, from, to);
+            let missing = r.get("error").is_some()
+                && r.get("from").map(|v| v.is_null()).unwrap_or(true);
+            return Ok((if missing { 404 } else { 200 }, r));
+        }
+        if *method == Method::Get && path == "/api/explain" {
+            let id = query.get("id").map(|s| s.as_str()).unwrap_or("");
+            if id.is_empty() {
+                return Err(ApiError::bad("missing id"));
+            }
+            let store = self.mgr.open(graph_key)?;
+            let g = store.read().map_err(|_| ApiError::new(500, "store lock"))?;
+            let r = analyze::explain(&g, id);
+            let status = if r.get("error").is_some() { 404 } else { 200 };
+            return Ok((status, r));
+        }
+        if *method == Method::Get && path == "/api/analyze" {
+            let g_lim = query.get("god").and_then(|s| s.parse::<usize>().ok());
+            let c_lim = query.get("communities").and_then(|s| s.parse::<usize>().ok());
+            let s_lim = query.get("surprising").and_then(|s| s.parse::<usize>().ok());
+            let y_lim = query.get("cycles").and_then(|s| s.parse::<usize>().ok());
+            let store = self.mgr.open(graph_key)?;
+            let g = store.read().map_err(|_| ApiError::new(500, "store lock"))?;
+            return Ok((200, analyze::summary(&g, g_lim, c_lim, y_lim, s_lim)));
+        }
+        if *method == Method::Get && path == "/api/scope" {
+            let q = query.get("q").map(|s| s.as_str()).unwrap_or("");
+            if q.trim().is_empty() {
+                return Ok((200, json!({ "nodes": [], "edges": [], "hits": [] })));
+            }
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(5);
+            let hops = query.get("hops").and_then(|s| s.parse::<usize>().ok());
+            let qvec = embed::embed(q);
+            let store = self.mgr.open(graph_key)?;
+            let g = store.read().map_err(|_| ApiError::new(500, "store lock"))?;
+            let ranked = graph::recall(&g, q, Some(limit), qvec.as_deref());
+            let hits = ranked["results"].as_array().cloned().unwrap_or_default();
+            let mut sub = analyze::scope(&g, &hits, hops, Some(60));
+            if let Some(obj) = sub.as_object_mut() {
+                obj.insert("mode".to_string(), ranked["mode"].clone());
+                obj.insert("hits".to_string(), Value::Array(hits));
+            }
+            return Ok((200, sub));
         }
 
         Ok((404, json!({ "error": "not found" })))
@@ -577,6 +818,9 @@ impl App {
             Arc::new(Vec::new())
         };
         if let Ok(mut c) = self.cache.lock() {
+            if c.len() > 16 {
+                c.clear();
+            }
             c.insert(
                 graph_key.to_string(),
                 GraphCacheEntry {
@@ -590,11 +834,69 @@ impl App {
         respond_bytes(req, 200, &bytes, accepts_gzip)
     }
 
-    fn respond_layout(&self, req: Request, graph_key: &str) -> std::io::Result<()> {
+    fn respond_graph_bin(
+        &self,
+        req: Request,
+        query: &HashMap<String, String>,
+        graph_key: &str,
+    ) -> std::io::Result<()> {
         let accepts_gzip = req
             .headers()
             .iter()
             .any(|h| h.field.equiv("Accept-Encoding") && h.value.as_str().contains("gzip"));
+        let store = match self.mgr.open(graph_key) {
+            Ok(s) => s,
+            Err(e) => return respond_json(req, e.code, json!({ "error": e.message })),
+        };
+        let g = match store.read() {
+            Ok(g) => g,
+            Err(_) => return respond_json(req, 500, json!({ "error": "store lock" })),
+        };
+        let rev = g.rev;
+        let client_rev = query.get("rev").and_then(|s| s.parse::<u64>().ok());
+        if client_rev == Some(rev) {
+            drop(g);
+            return respond_json(req, 200, json!({ "unchanged": true, "rev": rev }));
+        }
+        if let Ok(c) = self.graph_bin_cache.lock() {
+            if let Some(e) = c.get(graph_key).filter(|e| e.rev == rev) {
+                let bytes = if accepts_gzip { e.gz.clone() } else { e.plain.clone() };
+                drop(c);
+                drop(g);
+                return respond_bytes_ct(req, 200, &bytes, b"application/octet-stream", accepts_gzip);
+            }
+        }
+        let plain = Arc::new(encode_graph_bin(&g));
+        drop(g);
+        let gz = gzip_fast(&plain);
+        if let Ok(mut c) = self.graph_bin_cache.lock() {
+            if c.len() > 16 {
+                c.clear();
+            }
+            c.insert(
+                graph_key.to_string(),
+                GraphCacheEntry {
+                    rev,
+                    plain: plain.clone(),
+                    gz: gz.clone(),
+                },
+            );
+        }
+        let bytes = if accepts_gzip { gz } else { plain };
+        respond_bytes_ct(req, 200, &bytes, b"application/octet-stream", accepts_gzip)
+    }
+
+    fn respond_layout(
+        &self,
+        req: Request,
+        query: &HashMap<String, String>,
+        graph_key: &str,
+    ) -> std::io::Result<()> {
+        let accepts_gzip = req
+            .headers()
+            .iter()
+            .any(|h| h.field.equiv("Accept-Encoding") && h.value.as_str().contains("gzip"));
+        let client_hash = query.get("hash").map(|s| s.as_str()).filter(|s| !s.is_empty());
         let store = match self.mgr.open(graph_key) {
             Ok(s) => s,
             Err(_) => {
@@ -616,11 +918,15 @@ impl App {
                 Err(_) => return respond_json(req, 500, json!({ "error": "store lock" })),
             };
             let fresh = layout_service::is_fresh(&g);
+            if fresh && hash_matches(g.data.layout.hash.as_deref(), client_hash) {
+                let h = g.data.layout.hash.clone();
+                drop(g);
+                return respond_json(req, 200, json!({ "unchanged": true, "status": "ready", "hash": h }));
+            }
             if fresh || g.layout_running {
-                let rev = embed_rev(&g);
                 let status = if fresh { "ready" } else { "stale" };
                 let hash_str = g.data.layout.hash.as_deref().unwrap_or("");
-                let key = format!("{rev}|{hash_str}|{status}");
+                let key = format!("{}|{}|{}|{}", hash_str, status, g.data.layout.positions.len(), g.data.layout.links.len());
                 if let Ok(cache) = self.layout_cache.lock() {
                     if let Some(e) = cache.get(graph_key).filter(|e| e.key == key) {
                         let bytes = if accepts_gzip { e.gz.clone() } else { e.plain.clone() };
@@ -629,6 +935,7 @@ impl App {
                         return respond_bytes(req, 200, &bytes, accepts_gzip);
                     }
                 }
+                let rev = embed_rev(&g);
                 let payload = LayoutResponse {
                     status,
                     hash: &g.data.layout.hash,
@@ -651,10 +958,15 @@ impl App {
             Ok(g) => g,
             Err(_) => return respond_json(req, 500, json!({ "error": "store lock" })),
         };
-        let rev = embed_rev(&g);
-        let status = if layout_service::is_fresh(&g) { "ready" } else { "stale" };
+        let fresh = layout_service::is_fresh(&g);
+        if fresh && hash_matches(g.data.layout.hash.as_deref(), client_hash) {
+            let h = g.data.layout.hash.clone();
+            drop(g);
+            return respond_json(req, 200, json!({ "unchanged": true, "status": "ready", "hash": h }));
+        }
+        let status = if fresh { "ready" } else { "stale" };
         let hash_str = g.data.layout.hash.as_deref().unwrap_or("");
-        let key = format!("{rev}|{hash_str}|{status}");
+        let key = format!("{}|{}|{}|{}", hash_str, status, g.data.layout.positions.len(), g.data.layout.links.len());
         if let Ok(cache) = self.layout_cache.lock() {
             if let Some(e) = cache.get(graph_key).filter(|e| e.key == key) {
                 let bytes = if accepts_gzip { e.gz.clone() } else { e.plain.clone() };
@@ -663,6 +975,7 @@ impl App {
                 return respond_bytes(req, 200, &bytes, accepts_gzip);
             }
         }
+        let rev = embed_rev(&g);
         let payload = LayoutResponse {
             status,
             hash: &g.data.layout.hash,
@@ -675,6 +988,118 @@ impl App {
         self.cache_and_respond_layout(req, graph_key, key, plain, accepts_gzip)
     }
 
+    fn respond_layout_bin(
+        &self,
+        req: Request,
+        query: &HashMap<String, String>,
+        graph_key: &str,
+    ) -> std::io::Result<()> {
+        let accepts_gzip = req
+            .headers()
+            .iter()
+            .any(|h| h.field.equiv("Accept-Encoding") && h.value.as_str().contains("gzip"));
+        let client_hash = query.get("hash").map(|s| s.as_str()).filter(|s| !s.is_empty());
+        let store = match self.mgr.open(graph_key) {
+            Ok(s) => s,
+            Err(e) => return respond_json(req, e.code, json!({ "error": e.message })),
+        };
+        let needs_ensure = {
+            let g = match store.read() {
+                Ok(g) => g,
+                Err(_) => return respond_json(req, 500, json!({ "error": "store lock" })),
+            };
+            let fresh = layout_service::is_fresh(&g);
+            if fresh && hash_matches(g.data.layout.hash.as_deref(), client_hash) {
+                let h = g.data.layout.hash.clone();
+                drop(g);
+                return respond_json(req, 200, json!({ "unchanged": true, "status": "ready", "hash": h }));
+            }
+            if fresh || g.layout_running {
+                let status = if fresh { "ready" } else { "stale" };
+                let hash_str = g.data.layout.hash.as_deref().unwrap_or("");
+                let key = format!("{}|{}|{}|{}", hash_str, status, g.data.layout.positions.len(), g.data.layout.links.len());
+                if let Ok(cache) = self.layout_bin_cache.lock() {
+                    if let Some(e) = cache.get(graph_key).filter(|e| e.key == key) {
+                        let bytes = if accepts_gzip { e.gz.clone() } else { e.plain.clone() };
+                        drop(cache);
+                        drop(g);
+                        return respond_bytes_ct(req, 200, &bytes, b"application/octet-stream", accepts_gzip);
+                    }
+                }
+                let plain = Arc::new(encode_layout_bin(&g, fresh));
+                drop(g);
+                return self.cache_and_respond_layout_bin(req, graph_key, key, plain, accepts_gzip);
+            }
+            true
+        };
+        if needs_ensure {
+            layout_service::ensure_state(&self.mgr, graph_key);
+        }
+        let g = match store.read() {
+            Ok(g) => g,
+            Err(_) => return respond_json(req, 500, json!({ "error": "store lock" })),
+        };
+        let fresh = layout_service::is_fresh(&g);
+        if fresh && hash_matches(g.data.layout.hash.as_deref(), client_hash) {
+            let h = g.data.layout.hash.clone();
+            drop(g);
+            return respond_json(req, 200, json!({ "unchanged": true, "status": "ready", "hash": h }));
+        }
+        let status = if fresh { "ready" } else { "stale" };
+        let hash_str = g.data.layout.hash.as_deref().unwrap_or("");
+        let key = format!("{}|{}|{}|{}", hash_str, status, g.data.layout.positions.len(), g.data.layout.links.len());
+        if let Ok(cache) = self.layout_bin_cache.lock() {
+            if let Some(e) = cache.get(graph_key).filter(|e| e.key == key) {
+                let bytes = if accepts_gzip { e.gz.clone() } else { e.plain.clone() };
+                drop(cache);
+                drop(g);
+                return respond_bytes_ct(req, 200, &bytes, b"application/octet-stream", accepts_gzip);
+            }
+        }
+        let plain = Arc::new(encode_layout_bin(&g, fresh));
+        drop(g);
+        self.cache_and_respond_layout_bin(req, graph_key, key, plain, accepts_gzip)
+    }
+
+    fn respond_export(
+        &self,
+        req: Request,
+        query: &HashMap<String, String>,
+        graph_key: &str,
+    ) -> std::io::Result<()> {
+        let format = query.get("format").map(|s| s.as_str()).unwrap_or("json");
+        let store = match self.mgr.open(graph_key) {
+            Ok(s) => s,
+            Err(e) => return respond_json(req, e.code, json!({ "error": e.message })),
+        };
+        let out = {
+            let g = match store.read() {
+                Ok(g) => g,
+                Err(_) => return respond_json(req, 500, json!({ "error": "store lock" })),
+            };
+            export::render(&g, format)
+        };
+        let ext = if format == "obsidian" || format == "wiki" {
+            "json"
+        } else {
+            format
+        };
+        let resp = Response::from_data(out.body.into_bytes())
+            .with_status_code(200)
+            .with_header(
+                Header::from_bytes(&b"Content-Type"[..], out.content_type.as_bytes()).unwrap(),
+            )
+            .with_header(
+                Header::from_bytes(
+                    &b"Content-Disposition"[..],
+                    format!("attachment; filename=\"memhub-graph.{}\"", ext).as_bytes(),
+                )
+                .unwrap(),
+            )
+            .with_header(cors_origin());
+        req.respond(with_cors(resp))
+    }
+
     fn cache_and_respond_layout(
         &self,
         req: Request,
@@ -683,12 +1108,7 @@ impl App {
         plain: Arc<Vec<u8>>,
         accepts_gzip: bool,
     ) -> std::io::Result<()> {
-        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-        let gz = if enc.write_all(&plain).is_ok() {
-            Arc::new(enc.finish().unwrap_or_default())
-        } else {
-            Arc::new(Vec::new())
-        };
+        let gz = gzip_fast(&plain);
         {
             let mut cache = match self.layout_cache.lock() {
                 Ok(c) => c,
@@ -708,6 +1128,36 @@ impl App {
         }
         let bytes = if accepts_gzip { gz } else { plain };
         respond_bytes(req, 200, &bytes, accepts_gzip)
+    }
+
+    fn cache_and_respond_layout_bin(
+        &self,
+        req: Request,
+        graph_key: &str,
+        key: String,
+        plain: Arc<Vec<u8>>,
+        accepts_gzip: bool,
+    ) -> std::io::Result<()> {
+        let gz = gzip_fast(&plain);
+        {
+            let mut cache = match self.layout_bin_cache.lock() {
+                Ok(c) => c,
+                Err(e) => e.into_inner(),
+            };
+            if cache.len() > 16 {
+                cache.clear();
+            }
+            cache.insert(
+                graph_key.to_string(),
+                LayoutCacheEntry {
+                    key,
+                    plain: plain.clone(),
+                    gz: gz.clone(),
+                },
+            );
+        }
+        let bytes = if accepts_gzip { gz } else { plain };
+        respond_bytes_ct(req, 200, &bytes, b"application/octet-stream", accepts_gzip)
     }
 
     fn serve_static(&self, req: Request, path: &str) -> std::io::Result<()> {
@@ -885,19 +1335,323 @@ fn read_body(req: &mut Request) -> Result<Value, ApiError> {
     serde_json::from_slice(&buf).map_err(|_| ApiError::bad("invalid JSON"))
 }
 
-fn is_js_only_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/api/analyze"
-            | "/api/god"
-            | "/api/communities"
-            | "/api/surprising"
-            | "/api/cycles"
-            | "/api/path"
-            | "/api/explain"
-            | "/api/scope"
-            | "/api/export"
-    )
+fn parse_u64_lenient(v: &Value) -> u64 {
+    if let Some(u) = v.as_u64() {
+        return u;
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= 0.0 {
+            return f.round() as u64;
+        }
+        return 0;
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if let Ok(u) = trimmed.parse::<u64>() {
+            return u;
+        }
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() && f >= 0.0 {
+                return f.round() as u64;
+            }
+        }
+    }
+    0
+}
+
+fn normalize_session_key(session: Option<&str>) -> String {
+    session
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(80).collect())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+fn hash_matches(full: Option<&str>, client: Option<&str>) -> bool {
+    let (Some(full), Some(client)) = (full, client) else {
+        return false;
+    };
+    full == client || (client.len() == 20 && full.starts_with(client))
+}
+
+fn gzip_fast(plain: &[u8]) -> Arc<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    if enc.write_all(plain).is_ok() {
+        Arc::new(enc.finish().unwrap_or_default())
+    } else {
+        Arc::new(Vec::new())
+    }
+}
+
+fn pad4(buf: &mut Vec<u8>) {
+    let rem = buf.len() & 3;
+    if rem != 0 {
+        buf.resize(buf.len() + (4 - rem), 0);
+    }
+}
+
+fn push_utf8_clamped(arena: &mut Vec<u8>, s: &str, max_bytes: usize) -> (u32, u16) {
+    let off = arena.len() as u32;
+    if s.is_empty() {
+        return (off, 0);
+    }
+    let bytes = s.as_bytes();
+    let end = if bytes.len() <= max_bytes {
+        bytes.len()
+    } else {
+        let mut e = max_bytes;
+        while e > 0 && !s.is_char_boundary(e) {
+            e -= 1;
+        }
+        e
+    };
+    arena.extend_from_slice(&bytes[..end]);
+    (off, end as u16)
+}
+
+fn bin_node_type(kind: &str) -> u8 {
+    match kind {
+        "project" => 0,
+        "file" => 1,
+        "function" => 2,
+        "variable" => 3,
+        "concept" => 4,
+        "person" => 5,
+        "decision" => 6,
+        "session" => 7,
+        "note" => 8,
+        "folder" => 9,
+        _ => 8,
+    }
+}
+
+fn bin_node_tier(kind: &str) -> u8 {
+    match kind {
+        "project" | "decision" | "concept" | "person" | "session" => 0,
+        "folder" | "file" | "note" => 1,
+        "function" => 2,
+        "variable" => 3,
+        _ => 1,
+    }
+}
+
+fn bin_edge_type(kind: &str) -> u8 {
+    match kind {
+        "related" => 0,
+        "contains" => 1,
+        "defines" => 2,
+        "used-in" => 3,
+        "imports" => 4,
+        "calls" => 5,
+        "depends-on" => 6,
+        _ => 7,
+    }
+}
+
+/// Binary "MHG1" graph encoder matching `web/app.js:decodeGraphBin` byte-for-byte.
+fn encode_graph_bin(g: &GraphStore) -> Vec<u8> {
+    let n = g.data.nodes.len();
+    let mut id_to_idx: HashMap<&str, u32> = HashMap::with_capacity(n);
+    let mut project_by_name: HashMap<String, i32> = HashMap::new();
+    let mut nodes_vec: Vec<&crate::model::Node> = Vec::with_capacity(n);
+
+    let mut embed_count = 0u32;
+    let mut embed_sum_at = 0u64;
+    for (idx, node) in g.data.nodes.values().enumerate() {
+        id_to_idx.insert(node.id.as_str(), idx as u32);
+        if node.kind == "project" {
+            project_by_name.insert(node.id.to_lowercase(), idx as i32);
+            project_by_name.insert(node.label.to_lowercase(), idx as i32);
+        }
+        if let Some(e) = &node.embedding {
+            if !e.v.is_empty() {
+                embed_count = embed_count.wrapping_add(1);
+                embed_sum_at = embed_sum_at.wrapping_add(e.at);
+            }
+        }
+        nodes_vec.push(node);
+    }
+
+    let mut node_types = Vec::with_capacity(n);
+    let mut node_tiers = Vec::with_capacity(n);
+    let mut node_degs = Vec::with_capacity(n);
+    let mut node_proj_idx = Vec::with_capacity(n);
+    let mut node_id_off = Vec::with_capacity(n);
+    let mut node_id_len = Vec::with_capacity(n);
+    let mut node_label_off = Vec::with_capacity(n);
+    let mut node_label_len = Vec::with_capacity(n);
+    let mut node_desc_off = Vec::with_capacity(n);
+    let mut node_desc_len = Vec::with_capacity(n);
+    let mut node_note_count = Vec::with_capacity(n);
+    let mut arena: Vec<u8> = Vec::with_capacity(n * 32);
+
+    for (idx, node) in nodes_vec.iter().enumerate() {
+        node_types.push(bin_node_type(&node.kind));
+        node_tiers.push(bin_node_tier(&node.kind));
+        node_degs.push(g.degree.get(&node.id).copied().unwrap_or(0) as u32);
+        let proj_idx = if node.kind == "project" {
+            idx as i32
+        } else if let Some(p) = node
+            .meta
+            .as_object()
+            .and_then(|o| o.get("project"))
+            .and_then(|v| v.as_str())
+        {
+            let pl = p.to_lowercase();
+            project_by_name
+                .get(&pl)
+                .or_else(|| project_by_name.get(&format!("project:{}", pl)))
+                .copied()
+                .unwrap_or(-1)
+        } else {
+            -1
+        };
+        node_proj_idx.push(proj_idx);
+
+        let (io, il) = push_utf8_clamped(&mut arena, &node.id, u16::MAX as usize);
+        node_id_off.push(io);
+        node_id_len.push(il);
+        let (lo, ll) = push_utf8_clamped(&mut arena, &node.label, u16::MAX as usize);
+        node_label_off.push(lo);
+        node_label_len.push(ll);
+
+        let desc_preview = node
+            .meta
+            .as_object()
+            .and_then(|o| o.get("desc"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(GRAPH_DESC_PREVIEW).collect::<String>())
+            .unwrap_or_default();
+        let (doff, dlen) = push_utf8_clamped(&mut arena, &desc_preview, u16::MAX as usize);
+        node_desc_off.push(doff);
+        node_desc_len.push(dlen);
+
+        let nc = g
+            .notes_by_parent
+            .get(&node.id)
+            .map(|v| v.len().min(u16::MAX as usize) as u16)
+            .unwrap_or(0);
+        node_note_count.push(nc);
+    }
+
+    let mut edge_src = Vec::with_capacity(g.data.edges.len());
+    let mut edge_tgt = Vec::with_capacity(g.data.edges.len());
+    let mut edge_type = Vec::with_capacity(g.data.edges.len());
+    let mut edge_weight = Vec::with_capacity(g.data.edges.len());
+    for e in &g.data.edges {
+        if let (Some(&s), Some(&t)) = (id_to_idx.get(e.source.as_str()), id_to_idx.get(e.target.as_str())) {
+            edge_src.push(s);
+            edge_tgt.push(t);
+            edge_type.push(bin_edge_type(&e.kind));
+            edge_weight.push(if e.weight.is_finite() { e.weight as f32 } else { 1.0 });
+        }
+    }
+    let ec = edge_src.len();
+
+    let key_bytes = g.key.as_bytes();
+    let mut out = Vec::with_capacity(
+        32 + n * 40 + ec * 13 + key_bytes.len() + arena.len() + 64,
+    );
+    out.extend_from_slice(b"MHG1");
+    out.extend_from_slice(&g.rev.to_le_bytes());
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+    out.extend_from_slice(&(ec as u32).to_le_bytes());
+    out.extend_from_slice(&embed_count.to_le_bytes());
+    out.extend_from_slice(&embed_sum_at.to_le_bytes());
+
+    out.extend_from_slice(&node_types);
+    pad4(&mut out);
+    out.extend_from_slice(&node_tiers);
+    pad4(&mut out);
+    for v in node_degs { out.extend_from_slice(&v.to_le_bytes()); }
+    for v in node_proj_idx { out.extend_from_slice(&v.to_le_bytes()); }
+    for v in node_id_off { out.extend_from_slice(&v.to_le_bytes()); }
+    for v in node_id_len { out.extend_from_slice(&v.to_le_bytes()); }
+    pad4(&mut out);
+    for v in node_label_off { out.extend_from_slice(&v.to_le_bytes()); }
+    for v in node_label_len { out.extend_from_slice(&v.to_le_bytes()); }
+    pad4(&mut out);
+    for v in node_desc_off { out.extend_from_slice(&v.to_le_bytes()); }
+    for v in node_desc_len { out.extend_from_slice(&v.to_le_bytes()); }
+    pad4(&mut out);
+    for v in node_note_count { out.extend_from_slice(&v.to_le_bytes()); }
+    pad4(&mut out);
+
+    for v in edge_src { out.extend_from_slice(&v.to_le_bytes()); }
+    for v in edge_tgt { out.extend_from_slice(&v.to_le_bytes()); }
+    out.extend_from_slice(&edge_type);
+    pad4(&mut out);
+    for v in edge_weight { out.extend_from_slice(&v.to_le_bytes()); }
+
+    out.extend_from_slice(&(key_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(key_bytes);
+    pad4(&mut out);
+    out.extend_from_slice(&(arena.len() as u32).to_le_bytes());
+    out.extend_from_slice(&arena);
+    out
+}
+
+/// Binary "MHL1" layout encoder matching `web/app.js:decodeLayoutBin` byte-for-byte.
+fn encode_layout_bin(g: &GraphStore, ready: bool) -> Vec<u8> {
+    let n = g.data.layout.positions.len();
+    let mut id_to_idx: HashMap<&str, u32> = HashMap::with_capacity(n);
+    let mut positions: Vec<f32> = Vec::with_capacity(n * 3);
+    let mut node_id_off: Vec<u32> = Vec::with_capacity(n);
+    let mut node_id_len: Vec<u16> = Vec::with_capacity(n);
+    let mut arena: Vec<u8> = Vec::with_capacity(n * 24);
+
+    for (idx, (id, pos)) in g.data.layout.positions.iter().enumerate() {
+        id_to_idx.insert(id.as_str(), idx as u32);
+        positions.push(if pos[0].is_finite() { pos[0] as f32 } else { 0.0 });
+        positions.push(if pos[1].is_finite() { pos[1] as f32 } else { 0.0 });
+        positions.push(if pos[2].is_finite() { pos[2] as f32 } else { 0.0 });
+        let (off, len) = push_utf8_clamped(&mut arena, id, u16::MAX as usize);
+        node_id_off.push(off);
+        node_id_len.push(len);
+    }
+
+    let mut link_src = Vec::with_capacity(g.data.layout.links.len());
+    let mut link_tgt = Vec::with_capacity(g.data.layout.links.len());
+    let mut link_flags = Vec::with_capacity(g.data.layout.links.len());
+    let mut link_weight = Vec::with_capacity(g.data.layout.links.len());
+    for l in &g.data.layout.links {
+        if let (Some(&s), Some(&t)) = (id_to_idx.get(l.source.as_str()), id_to_idx.get(l.target.as_str())) {
+            link_src.push(s);
+            link_tgt.push(t);
+            link_flags.push(if l.real == Some(1) { 1u8 } else { 0u8 });
+            link_weight.push(if l.w.is_finite() { l.w as f32 } else { 1.0 });
+        }
+    }
+    let lc = link_src.len();
+
+    let hash_str = g.data.layout.hash.as_deref().unwrap_or("");
+    let hash_bytes = hash_str.as_bytes();
+    let hash_len = hash_bytes.len().min(20);
+    let mut hash_slot = [0u8; 20];
+    hash_slot[..hash_len].copy_from_slice(&hash_bytes[..hash_len]);
+
+    let mut out = Vec::with_capacity(40 + n * 18 + lc * 13 + arena.len() + 32);
+    out.extend_from_slice(b"MHL1");
+    out.extend_from_slice(&(if ready { 1u32 } else { 0u32 }).to_le_bytes());
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+    out.extend_from_slice(&(lc as u32).to_le_bytes());
+    out.extend_from_slice(&(hash_len as u32).to_le_bytes());
+    out.extend_from_slice(&hash_slot);
+
+    for v in positions { out.extend_from_slice(&v.to_le_bytes()); }
+    for v in link_src { out.extend_from_slice(&v.to_le_bytes()); }
+    for v in link_tgt { out.extend_from_slice(&v.to_le_bytes()); }
+    out.extend_from_slice(&link_flags);
+    pad4(&mut out);
+    for v in link_weight { out.extend_from_slice(&v.to_le_bytes()); }
+    for v in node_id_off { out.extend_from_slice(&v.to_le_bytes()); }
+    for v in node_id_len { out.extend_from_slice(&v.to_le_bytes()); }
+    pad4(&mut out);
+    out.extend_from_slice(&(arena.len() as u32).to_le_bytes());
+    out.extend_from_slice(&arena);
+    out
 }
 
 fn cors_origin() -> Header {
@@ -922,12 +1676,19 @@ fn respond_json(req: Request, code: u16, value: Value) -> std::io::Result<()> {
 }
 
 fn respond_bytes(req: Request, code: u16, body: &[u8], gzip: bool) -> std::io::Result<()> {
+    respond_bytes_ct(req, code, body, b"application/json; charset=utf-8", gzip)
+}
+
+fn respond_bytes_ct(
+    req: Request,
+    code: u16,
+    body: &[u8],
+    content_type: &[u8],
+    gzip: bool,
+) -> std::io::Result<()> {
     let mut resp = Response::from_data(body.to_vec())
         .with_status_code(code)
-        .with_header(
-            Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..])
-                .unwrap(),
-        )
+        .with_header(Header::from_bytes(&b"Content-Type"[..], content_type).unwrap())
         .with_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap())
         .with_header(cors_origin());
     if gzip {

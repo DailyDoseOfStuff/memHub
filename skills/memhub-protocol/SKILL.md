@@ -5,7 +5,7 @@ description: Use this skill whenever starting work on a project that lives under
 
 # memHub protocol: shared memory across agents
 
-memHub is the user's shared brain. Claude Code, opencode, Codex, Cursor, and any MCP client all read/write the same memory graph (`server/data/store.json`). Work as one of many writers: do not duplicate what another model already knows.
+memHub is the user's shared brain. Claude Code, opencode, Codex, Cursor, Antigravity, Gemini CLI, VS Code, and Copilot all read/write the same memory graph (Rust-backed `memhubd mcp` over `server/data/graphs/` + global `tokens.json`). Work as one of many writers: do not duplicate what another model already knows.
 
 ## Session start: recall FIRST
 
@@ -38,7 +38,7 @@ memhub_create_node { type: "concept", label: "auth rate limiter" }
 memhub_link_nodes { source: "project:myapp", target: "concept:auth-rate-limiter" }
 ```
 
-Node types: `project`, `file`, `function`, `variable`, `concept`, `person`, `decision`, `session`, `note`. Ids are deterministic (`project:memhub`, `file:c:/…/app.js`, `function:c:/…/store.js::upsertnode`), so `memhub_save_note`/`memhub_find_nodes` accepts either an id or plain text ids you can infer from labels.
+Node types: `project`, `folder`, `file`, `function`, `variable`, `concept`, `person`, `decision`, `session`, `note`. Ids are deterministic (`project:memhub`, `file:c:/…/app.js`, `function:c:/…/store.js::upsertnode`), so `memhub_save_note`/`memhub_find_nodes` accepts either an id or plain text ids you can infer from labels.
 
 The full code knowledge graph (functions/variables per project, `defines`/`used-in`/`contains` edges) is built by `node tools/codegraph.js` — re-run anytime, idempotent. The web UI has a project dropdown that filters the 3D graph to one project's galaxy.
 
@@ -65,6 +65,15 @@ memhub_communities { limit: 20 }
 `EXTRACTED` edges come from the source (imports, definitions); `INFERRED` edges
 are heuristic (word usage). `memhub_export` writes json/html/svg/graphml/cypher,
 a markdown wiki or an Obsidian vault.
+
+## Terminal output compaction (save tokens globally)
+
+Prefer running noisy commands through memHub's Rust compaction layer so errors/diagnostics survive without bloating context:
+
+- MCP: `memhub_exec { command: "cargo test", max_tokens: 1500, session: "<session>" }` (raw log persisted on failure/truncation)
+- MCP: `memhub_compact { text: "<raw output>", command: "git diff" }`
+- MCP: `memhub_tokens {}` (global savings across recall + terminal)
+- CLI: `memhub run -- cargo test`, `git diff | memhub compact --command "git diff"`, `memhub tokens`
 
 ## Do not
 
