@@ -1,11 +1,11 @@
 ---
 name: memhub-protocol
-description: Use this skill whenever starting work on a project that lives under the user's project folder, when the user references a "shared memory", "memHub", or asks to remember/recall decisions across agents, or when finishing a session with decisions worth persisting. Teaches the memHub MCP tool protocol and the recall-first workflow.
+description: Use this skill when resuming work on a project tracked in memHub, when the user references a "shared memory" or "memHub" or asks to remember/recall decisions across agents, or when finishing a session with decisions worth persisting. Teaches the memHub MCP tool protocol and the recall-first workflow.
 ---
 
 # memHub protocol: shared memory across agents
 
-memHub is the user's shared brain. Claude Code, opencode, Codex, Cursor, Antigravity, Gemini CLI, VS Code, and Copilot all read/write the same memory graph (Rust-backed `memhubd mcp` over `server/data/graphs/` + global `tokens.json`). Work as one of many writers: do not duplicate what another model already knows.
+memHub is the user's shared brain. Claude Code, opencode, Codex, Cursor, Antigravity, Gemini CLI, VS Code, and Copilot all read/write the same memory graph (`memhub mcp`: the Rust engine when built, otherwise a Node fallback that has no `memhub_exec`, `memhub_compact`, `memhub_tokens` or `memhub_graphs`). Work as one of many writers: do not duplicate what another model already knows.
 
 ## Session start: recall FIRST
 
@@ -20,7 +20,7 @@ Budget keeps the reply inside a token allowance (rank-ordered fill, near-duplica
 If the project is not yet in the graph, offer:
 
 ```
-node tools/import.js <project root>     # then recall again
+memhub import <project root>     # then recall again
 ```
 
 ## During work: capture decisions and context
@@ -28,7 +28,7 @@ node tools/import.js <project root>     # then recall again
 Store things another agent (or the user, tomorrow) will need. Prefer attaching to a node so the 3D universe clusters and provenance ("Origin") stay meaningful:
 
 ```
-memhub_save_note { text: "<fact/decision>", parent: "<node id>", tags: ["decision"], model: "claude-opus-4-6", session: "<session id if known>" }
+memhub_save_note { text: "<fact/decision>", parent: "<node id>", tags: ["decision"], model: "<your model id>", session: "<session id if known>" }
 ```
 
 Create missing concept nodes instead of free-floating notes:
@@ -40,14 +40,14 @@ memhub_link_nodes { source: "project:myapp", target: "concept:auth-rate-limiter"
 
 Node types: `project`, `folder`, `file`, `function`, `variable`, `concept`, `person`, `decision`, `session`, `note`. Ids are deterministic (`project:memhub`, `file:c:/…/app.js`, `function:c:/…/store.js::upsertnode`), so `memhub_save_note`/`memhub_find_nodes` accepts either an id or plain text ids you can infer from labels.
 
-The full code knowledge graph (functions/variables per project, `defines`/`used-in`/`contains` edges) is built by `node tools/codegraph.js` — re-run anytime, idempotent. The web UI has a project dropdown that filters the 3D graph to one project's galaxy.
+The full code knowledge graph (functions/variables per project, `defines`/`used-in`/`contains` edges) is built by `memhub codegraph <dir>` — re-run anytime, idempotent. The web UI has a project dropdown that filters the 3D graph to one project's galaxy.
 
 ## Session end: handoff note
 
 Write one handoff note when work leaves anything unfinished:
 
 ```
-memhub_save_note { text: "<what is done><what is next><landmines>", parent: "project:<slug>", tags: ["handoff"], model: "claude-opus-4-6" }
+memhub_save_note { text: "<what is done><what is next><landmines>", parent: "project:<slug>", tags: ["handoff"], model: "<your model id>" }
 ```
 
 ## Understanding structure: analyze before reading files

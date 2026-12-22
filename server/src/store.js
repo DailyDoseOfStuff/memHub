@@ -685,14 +685,6 @@ function computeAndStoreLayout(s, expectedHash) {
   return { hash, positions, links, status: 'ready' };
 }
 
-function getLayoutStatus(storeObj) {
-  const s = storeObj || store;
-  const h = s.layout ? s.layout.hash : null;
-  const ready = layoutReady(s);
-  if (!ready || ready.targetHash) return { status: layoutInflight ? 'computing' : 'stale', hash: h };
-  return { status: 'ready', hash: h, positions: s.layout.positions, links: s.layout.links };
-}
-
 // --- provenance: where a node came from -------------------------------------
 // Models and sessions that touched the node, derived from attached notes
 // (model/session fields). Deterministic: notes-count desc, then name asc.
@@ -749,6 +741,5 @@ module.exports = {
   needsEmbedding,
   refreshEmbedding,
   ensureLayout,
-  getLayoutStatus,
   nodeOrigin,
 };
