@@ -312,6 +312,7 @@
   let tokensInFlight = false;
   let healthInFlight = false;
   let lastSidebarRev = null;
+  let feedApi = null;
 
   function apiUrl(path) {
     if (!selectedGraph) return path;
@@ -435,6 +436,7 @@
     lastMembershipKey = '';
     window.__memhubMembers = null;
     projectFilterId = '';
+    if (feedApi) feedApi.setProject('');
     const pf = $('project-filter');
     if (pf) { pf.innerHTML = '<option value="">All projects</option>'; pf.value = ''; }
     selectedNodeId = null;
@@ -770,6 +772,10 @@
     sel.innerHTML = '<option value="">All projects</option>' +
       projects.map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('');
     if (current && projects.some((p) => p.id === current)) sel.value = current;
+    if (feedApi) {
+      feedApi.refreshProjects();
+      feedApi.setProject(projectFilterId);
+    }
   }
 
   /* ---------- library column: nodes grouped by project galaxy ---------- */
@@ -1326,8 +1332,89 @@
     if (graph3d && graph3d.setCameraMode) graph3d.setCameraMode(camMode);
   }
 
+  /* ---------- live agent feed (MCP / CLI activity) ---------- */
+  function graphNeighbors(id) {
+    const out = [];
+    const g = graphData;
+    if (g._bin) {
+      const idx = g.nodes.findIndex((n) => n.id === id);
+      if (idx < 0) return out;
+      const b = g._bin;
+      for (let i = 0; i < b.E && out.length < 12; i++) {
+        const s = b.edgeSrc[i], t = b.edgeTgt[i];
+        if (s === idx) out.push(g.nodes[t].id);
+        else if (t === idx) out.push(g.nodes[s].id);
+      }
+    } else {
+      for (const e of g.edges || []) {
+        if (e.source === id) out.push(e.target);
+        else if (e.target === id) out.push(e.source);
+        if (out.length >= 12) break;
+      }
+    }
+    return [...new Set(out)].filter((x) => nodeById.has(x));
+  }
+
+  function replayPathPulse(api) {
+    const allowed = projectFilterId ? projectMembers(projectFilterId) : null;
+    const inScope = (id) => !allowed || allowed.has(id);
+    const nodes = (graphData.nodes || []).filter((n) => inScope(n.id));
+    if (nodes.length < 2) return;
+    const startId = selectedNodeId && inScope(selectedNodeId) && nodeById.has(selectedNodeId) ? selectedNodeId : nodes[0].id;
+    const path = [startId];
+    for (let step = 0; step < 5; step++) {
+      const next = graphNeighbors(path[path.length - 1]).find((id) => !path.includes(id) && inScope(id));
+      if (!next) break;
+      path.push(next);
+    }
+    if (path.length < 2) return;
+    const edges = path.slice(1).map((id, i) => [path[i], id]);
+    const label = (id) => (nodeById.get(id) || {}).label || id;
+    const ev = {
+      ts: new Date().toISOString(), agent: 'preview', tool: 'memhub_path',
+      summary: `${label(path[0])} → ${label(path[path.length - 1])}`,
+      nodes: path, edges, ok: true,
+    };
+    api.push(ev);
+    api.fire(ev);
+  }
+
+  function initFeed() {
+    if (!window.MemHubFeed) return;
+    const allowedNow = () => (projectFilterId ? projectMembers(projectFilterId) : null);
+    feedApi = MemHubFeed.create({
+      interval: 900,
+      getProjects: () => (graphData.nodes || []).filter((n) => n.type === 'project')
+        .map((p) => ({ id: p.id, label: p.label || p.id }))
+        .sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0)),
+      onProject: (id) => {
+        projectFilterId = id || '';
+        const pf = $('project-filter');
+        if (pf) pf.value = projectFilterId;
+        applyGraphFilter();
+      },
+      onEditProject: (id) => { if (nodeById.has(id)) selectNode(id); },
+      inProject: (id) => { const a = allowedNow(); return !a || a.has(id); },
+      onPulse: (ev, hue, color) => {
+        const allowed = allowedNow();
+        const nodes = (ev.nodes || []).filter((id) => !allowed || allowed.has(id));
+        const edges = (ev.edges || []).filter((p) => Array.isArray(p) && p.length >= 2 && (!allowed || (allowed.has(p[0]) && allowed.has(p[1]))));
+        if (!nodes.length && !edges.length) return;
+        if (forceGraph && forceGraph.pulsePath) forceGraph.pulsePath(nodes, edges, color);
+      },
+      onPick: (ev) => {
+        const allowed = allowedNow();
+        const first = (ev.nodes || []).find((id) => nodeById.has(id) && (!allowed || allowed.has(id)));
+        if (first) selectNode(first);
+      },
+      onPreview: replayPathPulse,
+      onSavings: () => pollTokens(),
+    });
+  }
+
   /* ---------- init ---------- */
   function init() {
+    pollTokens();
     const handlers = {
       onSelect: (node) => selectNode(node ? node.id : null),
       onFocus: async (node) => {
@@ -1355,6 +1442,7 @@
       resume: () => { const cur = viewMode === '2d' && graph2d ? graph2d : graph3d; if (cur) cur.resume(); },
       notifyAdded: (nIds, eIds) => views().forEach((v) => { if (v.notifyAdded) v.notifyAdded(nIds, eIds); }),
       recenter: () => { const cur = viewMode === '2d' && graph2d ? graph2d : graph3d; if (cur && cur.recenter) cur.recenter(); },
+      pulsePath: (nodeIds, edges, color) => views().forEach((v) => { if (v.pulsePath) v.pulsePath(nodeIds, edges, color); }),
     };
 
     const b3 = $('view-3d-btn'), b2 = $('view-2d-btn');
@@ -1375,6 +1463,7 @@
     if (pf) pf.addEventListener('change', () => {
       projectFilterId = pf.value;
       applyGraphFilter();
+      if (feedApi) feedApi.setProject(projectFilterId);
     });
 
     const searchWrap = $('search-wrap');
@@ -1449,6 +1538,7 @@
     } catch {}
     $('stats-btn').addEventListener('click', () => { toggleMenuPop(false); modalStats(); });
     $('log-btn').addEventListener('click', () => { toggleMenuPop(false); modalLog(); });
+    initFeed();
     $('backup-btn').addEventListener('click', async () => {
       if (graphReadOnly) return toast('All projects is read-only', true);
       const r = await api('/api/backup', { method: 'POST' });
@@ -1489,8 +1579,7 @@
         setTimeout(() => loadGraph(true).catch(() => {}), 2000);
       });
       setInterval(() => { if (!document.hidden) loadLayout(); }, 30000);
-      pollTokens();
-      setInterval(() => { if (!document.hidden) pollTokens(); }, 5000);
+      setInterval(() => { if (!document.hidden) pollTokens(); }, 2000);
     });
 
     document.addEventListener('visibilitychange', () => {
@@ -1564,6 +1653,8 @@
     return (n / 1000000).toFixed(2).replace(/\.?0+$/, '') + 'M';
   }
 
+  let tokShown = -1;
+  let tokAnim = 0;
   async function pollTokens() {
     if (document.hidden || tokensInFlight) return;
     tokensInFlight = true;
@@ -1579,10 +1670,32 @@
       const pct = total > 0 ? Math.round((all.saved / total) * 100) : 0;
 
       $('token-bar-fill').style.width = pct + '%';
-      const label = total > 0
-        ? fmtTok(all.saved) + ' tok saved (' + pct + '%)'
-        : '0 tok saved';
-      $('token-bar-label').textContent = label;
+      const label = (s) => (total > 0 ? fmtTok(s) + ' tok saved (' + pct + '%)' : '0 tok saved');
+      const from = tokShown;
+      if (all.saved !== tokShown) {
+        tokShown = all.saved;
+        cancelAnimationFrame(tokAnim);
+        if (from < 0 || all.saved <= from) {
+          $('token-bar-label').textContent = label(all.saved);
+        } else {
+          const bar = $('token-bar');
+          if (bar) {
+            bar.classList.remove('bump');
+            void bar.offsetWidth;
+            bar.classList.add('bump');
+          }
+          let finished = false;
+          const t0 = performance.now();
+          const step = (now) => {
+            const k = Math.min(1, (now - t0) / 450);
+            $('token-bar-label').textContent = label(Math.round(from + (all.saved - from) * (1 - Math.pow(1 - k, 3))));
+            if (k < 1) tokAnim = requestAnimationFrame(step);
+            else finished = true;
+          };
+          tokAnim = requestAnimationFrame(step);
+          setTimeout(() => { if (!finished) { cancelAnimationFrame(tokAnim); $('token-bar-label').textContent = label(all.saved); } }, 600);
+        }
+      }
 
       const tips = Object.entries(t.sessions || {})
         .sort((a, b) => b[1].saved - a[1].saved)

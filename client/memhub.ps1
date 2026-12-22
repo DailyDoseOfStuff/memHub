@@ -18,6 +18,22 @@ $ErrorActionPreference = 'Stop'
 $Base = 'http://127.0.0.1:4777'
 if ($env:MEMHUB_URL) { $Base = $env:MEMHUB_URL.TrimEnd('/') }
 
+function Get-AuthToken {
+  if ($env:MEMHUB_TOKEN) { return $env:MEMHUB_TOKEN.Trim() }
+  $dirs = @()
+  if ($env:MEMHUB_DATA) { $dirs += $env:MEMHUB_DATA }
+  $dirs += (Join-Path $PSScriptRoot '..\server\data')
+  $dirs += (Join-Path $HOME '.memhub-graph')
+  foreach ($d in $dirs) {
+    $f = Join-Path $d 'auth-token'
+    if (Test-Path $f) { return (Get-Content -Raw $f).Trim() }
+  }
+  return ''
+}
+$Token = Get-AuthToken
+$AuthHeaders = @{}
+if ($Token) { $AuthHeaders['X-MemHub-Token'] = $Token }
+
 function Show-Usage {
   @'
 MemHub CLI - talks to the MemHub server at http://127.0.0.1:4777 (override with MEMHUB_URL).
@@ -61,7 +77,7 @@ function Show-HttpError([object]$Err, [string]$Url) {
 function ApiGet([string]$Path) {
   $url = $Base + $Path
   try {
-    Invoke-RestMethod -Method Get -Uri $url
+    Invoke-RestMethod -Method Get -Uri $url -Headers $AuthHeaders
   } catch {
     Show-HttpError $_ $url
   }
@@ -71,7 +87,7 @@ function ApiPost([string]$Path, [object]$Body) {
   $url = $Base + $Path
   try {
     $json = ConvertTo-Json -InputObject $Body -Depth 6 -Compress
-    Invoke-RestMethod -Method Post -Uri $url -ContentType 'application/json' -Body $json
+    Invoke-RestMethod -Method Post -Uri $url -ContentType 'application/json' -Headers $AuthHeaders -Body $json
   } catch {
     Show-HttpError $_ $url
   }

@@ -2,8 +2,10 @@
 
 const fs = require('fs');
 const path = require('path');
+const auth = require('./auth');
 
 const WEB_DIR = path.join(__dirname, '..', '..', 'web');
+const TOKEN = auth.ensureToken();
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -16,21 +18,31 @@ const MIME = {
   '.wasm': 'application/wasm',
 };
 
-const CORS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
+const HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
   // Local tool serves editable files: no validators sent, so heuristic browser
   // caching would pin stale app.js/graph.js across edits. Revalidate always.
   'Cache-Control': 'no-cache',
   Pragma: 'no-cache',
 };
 
+function send(res, code, contentType, body) {
+  res.writeHead(code, { 'Content-Type': contentType, ...HEADERS });
+  res.end(body);
+}
+
 function handle(req, res, url) {
   try {
+    const denied = auth.checkHost(req);
+    if (denied) {
+      send(res, denied.code, 'text/plain; charset=utf-8', denied.error);
+      return true;
+    }
+
     if (req.method !== 'GET') {
-      res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8', ...CORS });
-      res.end('method not allowed');
+      send(res, 405, 'text/plain; charset=utf-8', 'method not allowed');
       return true;
     }
 
@@ -38,40 +50,40 @@ function handle(req, res, url) {
     try {
       pathname = decodeURIComponent(url.pathname);
     } catch {
-      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', ...CORS });
-      res.end('bad path encoding');
+      send(res, 400, 'text/plain; charset=utf-8', 'bad path encoding');
       return true;
     }
 
     if (pathname.includes('..')) {
-      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', ...CORS });
-      res.end('forbidden');
+      send(res, 403, 'text/plain; charset=utf-8', 'forbidden');
       return true;
     }
 
     const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
     const file = path.join(WEB_DIR, rel);
     if (!file.startsWith(WEB_DIR + path.sep) && file !== WEB_DIR) {
-      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', ...CORS });
-      res.end('forbidden');
+      send(res, 403, 'text/plain; charset=utf-8', 'forbidden');
       return true;
     }
 
     fs.readFile(file, (err, data) => {
       if (err) {
-        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', ...CORS });
-        res.end('not found');
+        send(res, 404, 'text/plain; charset=utf-8', 'not found');
         return;
       }
       const ext = path.extname(file).toLowerCase();
-      res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', ...CORS });
-      res.end(data);
+      const type = MIME[ext] || 'application/octet-stream';
+      // Token goes into same-origin HTML only. A cross-origin page cannot read
+      // an HTML response, but it could execute a JS file loaded via <script>.
+      const body = ext === '.html'
+        ? auth.injectToken(data.toString('utf8'), TOKEN)
+        : data;
+      send(res, 200, type, body);
     });
     return true;
   } catch {
     try {
-      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', ...CORS });
-      res.end('error');
+      send(res, 500, 'text/plain; charset=utf-8', 'error');
     } catch {
       // headers already sent
     }

@@ -8,11 +8,12 @@ const path = require('path');
 const PORT = 4789;
 const BASE = `http://127.0.0.1:${PORT}`;
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'memhub-flake-'));
-const ENV = { ...process.env, MEMHUB_PORT: String(PORT), MEMHUB_DATA: DATA, MEMHUB_NO_EMBED: '1' };
+const TOKEN = 'flake-token-0123456789abcdef0123456789abcdef';
+const ENV = { ...process.env, MEMHUB_PORT: String(PORT), MEMHUB_DATA: DATA, MEMHUB_NO_EMBED: '1', MEMHUB_TOKEN: TOKEN, MEMHUB_ENGINE: 'node' };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function mj(method, p, body) {
-  const res = await fetch(BASE + p, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  const res = await fetch(BASE + p, { method, headers: { 'X-MemHub-Token': TOKEN, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
   let json = {};
   try { json = await res.json(); } catch { json = { _raw: 'unparseable' }; }
   return { status: res.status, json };

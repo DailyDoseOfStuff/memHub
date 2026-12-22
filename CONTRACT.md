@@ -64,10 +64,10 @@ its release binary exists.
 
 ## API contract (exact paths & payloads - any agent:: DO NOT DEVIATE)
 
-Base: `http://127.0.0.1:4777`. All responses JSON. CORS: `Access-Control-Allow-Origin: *`, handle OPTIONS with 204.
+Base: `http://127.0.0.1:4777`. All responses JSON. No CORS: `OPTIONS` returns 204 without cross-origin grants. Every `/api/*` request must carry the per-install token from `<data>/auth-token` in `X-MemHub-Token` (or `Authorization: Bearer`), a loopback/allow-listed `Host`, and a same-origin `Origin` when the browser sends one. Writes must send `Content-Type: application/json`. The web UI gets the token injected into same-origin HTML automatically. `/api/exec` is disabled unless `MEMHUB_ALLOW_EXEC=1`.
 
 External consumers (do NOT remove endpoints these use):
-- A reference harness (`src/memHub.rs` in an MCP client): `GET /api/health`, `POST /api/node` (expects idempotent upsert, reads `node.id`), `GET /api/query/:id?hops=2` (reads `center` + `subgraph.nodes[].{id,label,type}`), `GET /api/notes?parent=` (reads `notes[].{id,text,model,createdAt}`), `POST /api/notes`, `GET /api/search?q&limit` (reads `results[].{id,label,type,score}`), `POST /api/sessions`, `DELETE /api/notes/:id`, `DELETE /api/node/:id`. Its web dashboard fetches `GET /api/graph` from the browser (needs the CORS wildcard).
+- A reference harness (`src/memHub.rs` in an MCP client): `GET /api/health`, `POST /api/node` (expects idempotent upsert, reads `node.id`), `GET /api/query/:id?hops=2` (reads `center` + `subgraph.nodes[].{id,label,type}`), `GET /api/notes?parent=` (reads `notes[].{id,text,model,createdAt}`), `POST /api/notes`, `GET /api/search?q&limit` (reads `results[].{id,label,type,score}`), `POST /api/sessions`, `DELETE /api/notes/:id`, `DELETE /api/node/:id`. Its web dashboard fetches `GET /api/graph` from the browser and must supply the token from `<data>/auth-token`.
 
 - `GET /api/health` → `{ ok: true, version, counts: { nodes, edges, notes, sessions } }`
 - `GET /api/graph` → `{ nodes: [Node], edges: [Edge], notes: [Note], embedRev }` (full graph + notes for the 3D UI; nodes are stripped of `embedding`; `embedRev` changes whenever any vector changes)
@@ -89,6 +89,7 @@ External consumers (do NOT remove endpoints these use):
 - `GET /api/query/:id?hops=2` → `{ center, subgraph: { nodes: [Node], edges: [Edge] } }` - BFS neighborhood. `hops` clamped to 1-5; missing/invalid → 2.
 - `POST /api/backup` → `{ ok, file: "<ABSOLUTE path to server/data/backup-<ISO>.json>" }` (full copy, NOT debounced, writes immediately)
 - `GET /api/log?limit=50` → `{ log: [...] }` (capped at 500 entries, oldest evicted)
+- `POST /api/compact` body `{ text, command?, exitCode?, maxTokens?, session?, agent? }` → `{ output, stats }`; `POST /api/exec` (needs `MEMHUB_ALLOW_EXEC=1`) body `{ command, cwd?, shell?, maxTokens?, session?, agent? }` → `{ command, exitCode, durationMs, output, rawLogPath?, stats }`. Both record saved tokens under source `terminal` and emit an activity event with the compacted `output`.
 - `GET /api/tokens` → `{ all: { calls, used, saved }, sessions: { <id>: { calls, used, saved, lastAt } } }` - token-savings ledger, recorded only by budgeted recall calls (HTTP `?session=` / MCP `session` arg; bucket defaults to `mcp`/`default` when absent). Persisted in store.json, survives restarts. Web UI renders it as the savings bar.
 - `GET /api/god?limit=10` → `{ godNodes: [ { id, label, type, score, degree } ] }` - confidence-weighted degree; structural edges (`defines`, `imports`, `calls`) count 1.5x.
 - `GET /api/communities?limit=50` → `{ communities: [ { id, label, size, cohesion, anchor, members } ] }` - deterministic greedy-modularity partition (no seed). `members` is a 20-node sample; `anchor` is the highest-degree member.
@@ -127,6 +128,9 @@ Tools (thin wrappers over store/graph - each returns the same JSON as the REST c
 15. `memhub_explain` args `{ id: string }`
 16. `memhub_analyze` args `{ god?: number, communities?: number, cycles?: number, surprising?: number }` - hubs, partition, cycles, bridges in one call.
 17. `memhub_export` args `{ format?: string }` - returns `{ format, contentType, body }`; bodies over 200 KB return `{ truncated: true, bytes, hint }` instead.
+18. `memhub_exec` args `{ command, cwd?, shell?, max_tokens?, session?, agent?, save_raw?, graph? }` - runs through the Rust terminal layer; the text result is only `$ command` plus the compacted output (with `[exit N]` / `[raw log: path]` lines when relevant).
+19. `memhub_compact` args `{ text, command?, exit_code?, max_tokens?, session?, agent?, graph? }` - the text result is only the compacted output.
+20. `memhub_tokens` args `{ scope?: "global"|"graph" }` - savings ledger across recall and terminal compaction.
 
 The MCP server imports store/graph DIRECTLY (same process, no HTTP needed) - so it works even if the web server isn't running. New-analysis tools are pure functions over the store, so they work with either HTTP engine.
 

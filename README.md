@@ -62,7 +62,7 @@ memhub_recall { "query": "current project decisions", "budget": 1500 }
 ```
 
 > [!IMPORTANT]
-> **Local loopback only.** memHub binds to `127.0.0.1` with no authentication and is designed strictly for local use. Do not expose or port-forward port `4777`.
+> **Local loopback only.** memHub binds to `127.0.0.1`, rejects non-loopback `Host`/cross-origin requests, and requires a per-install token (`<data>/auth-token`, sent as `X-MemHub-Token` or `Authorization: Bearer`) on `/api/*`. It is designed strictly for local use. Do not expose or port-forward port `4777`.
 
 ---
 
@@ -120,6 +120,7 @@ Full methodology and reproducible scripts live in [bench/README.md](bench/README
 |---|---|
 | **Cross-Model Shared Memory** | Unified local store for Claude Code, Claude Desktop, Codex, Cursor, opencode, Gemini CLI, Antigravity, VS Code Copilot, and Copilot CLI. |
 | **Budgeted Context Recall** | Rank-then-fill assembly, Jaccard near-duplicate note pruning, compact neighbor rows (`label*weight`), and hard token ceiling enforcement. |
+| **Terminal Output Compaction** | `memhub run -- <cmd>` or MCP `memhub_exec` runs a command and returns only `$ command` plus the compacted output (errors kept, ANSI/progress/log noise stripped). Raw log on failure; savings in the token dashboard. |
 | **Codebase Graph Importer** | Built-in zero-dependency parser (`tools/codegraph.js`) for JS/TS, Python, Rust, and Swift extracting `contains`, `defines`, `used-in`, and `imports` edges. |
 | **Graph Intelligence** | Structural hubs (*god nodes*), deterministic greedy-modularity communities, shortest-path confidence tracing, import cycle detection, and cross-cluster bridge discovery. |
 | **Deterministic Exports** | Reproducible exports to standalone HTML, SVG, GraphML (Gephi/yEd/NetworkX), Cypher (Neo4j), Markdown Wiki, and Obsidian vaults. |
@@ -141,6 +142,9 @@ memhub query "where does recall trim the budget?" --hops 1
 
 # Structural report: hubs, communities, cycles, and surprising bridges
 memhub analyze
+
+# Run a noisy command: agents see only the command line and the compacted output
+memhub run -- cargo test
 ```
 
 ---
@@ -174,7 +178,7 @@ npm start          # starts web UI + REST API on http://127.0.0.1:4777
 npm test           # runs 61 offline end-to-end tests
 ```
 
-On Windows, `powershell -ExecutionPolicy Bypass -File .\install.ps1` auto-configures up to 9 AI coding harnesses in one pass.
+On Windows, `powershell -ExecutionPolicy Bypass -File .\install.ps1` auto-configures up to 10 AI coding harnesses in one pass.
 
 <details>
 <summary><strong>Supported MCP Clients &amp; Config Paths</strong></summary>
@@ -190,6 +194,7 @@ On Windows, `powershell -ExecutionPolicy Bypass -File .\install.ps1` auto-config
 | Antigravity IDE | `~/.gemini/antigravity-ide/mcp_config.json` |
 | VS Code / Copilot | `%APPDATA%\Code\User\mcp.json` |
 | Copilot CLI | `~/.copilot/config.json` |
+| Freebuff Desktop | `~/.agents/mcp.json` (enable in Settings > Connectors) |
 
 Full JSON/TOML snippets: [INTEGRATION.md](INTEGRATION.md).
 
@@ -225,6 +230,7 @@ Point any MCP client at `node <path-to-memhub>/server/src/mcp.js` (the MCP serve
 | `memhub_analyze` / `memhub_god_nodes` / `memhub_communities` | Structural hubs, subsystems, import cycles, and cross-cluster bridges |
 | `memhub_path` / `memhub_explain` | Shortest path with weakest-hop confidence; single-node structural summary |
 | `memhub_export` | Export graph to `json`, `html`, `svg`, `graphml`, `cypher`, `wiki`, or `obsidian` |
+| `memhub_exec` / `memhub_compact` | Run a terminal command, or compact raw output, and return only the input and compacted output |
 | `memhub_stats` / `memhub_list_notes` / `memhub_backup` / `memhub_graphs` | Statistics, filtered note lookup, backups, and multi-graph discovery |
 
 Full schemas and REST routes: [CONTRACT.md](CONTRACT.md).
@@ -238,6 +244,7 @@ By default, data is stored in `~/.memhub-graph/` (or `server/data/` when present
 ```text
 ~/.memhub-graph/
 ├── store.json            # nodes, edges, notes, sessions, layout cache, token ledger
+├── auth-token            # per-install API token (auto-generated, 0600)
 ├── store.json.backups/   # timestamped backups
 └── llm-cache/            # local MiniLM-L6-v2 ONNX model (~23 MB, downloaded once)
 ```
@@ -247,6 +254,10 @@ By default, data is stored in `~/.memhub-graph/` (or `server/data/` when present
 | `MEMHUB_PORT` | `4777` | HTTP server port |
 | `MEMHUB_BIND` | `127.0.0.1` | Bind address (keep on loopback) |
 | `MEMHUB_DATA` | `~/.memhub-graph` | Active data directory |
+| `MEMHUB_TOKEN` | auto-generated | API token override (otherwise read from/written to `<data>/auth-token`) |
+| `MEMHUB_ALLOWED_HOSTS` | unset | Comma-separated extra `Host` names allowed on the HTTP server |
+| `MEMHUB_ALLOWED_ORIGINS` | unset | Comma-separated extra cross-origin `Origin` values allowed on `/api/*` |
+| `MEMHUB_ALLOW_EXEC` | unset | Set to `1` to enable `POST /api/exec` (command execution over HTTP is off by default) |
 | `MEMHUB_GRAPH` | Nearest `.git`/`.memhub` | Default isolated graph key (Rust engine) |
 | `MEMHUB_ENGINE` | `auto` | Set to `node` to force the JS reference engine |
 | `MEMHUB_NO_EMBED` | unset | Set to `1` to disable local embeddings (lexical-only mode) |

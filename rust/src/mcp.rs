@@ -3,6 +3,7 @@
 use crate::analyze;
 use crate::compact::{self, CompactOptions};
 use crate::embed;
+use crate::events::{self, ActivityEvent};
 use crate::exec::{self, ExecRequest};
 use crate::export;
 use crate::graph;
@@ -75,8 +76,12 @@ pub fn run(mgr: Arc<Manager>) -> Result<(), String> {
                     continue;
                 }
                 let params = body.get("params").cloned().unwrap_or(Value::Null);
-                let result = match call_tool(&mgr, &params) {
-                    Ok(v) => json!({ "content": [{ "type": "text", "text": v.to_string() }] }),
+                let started = std::time::Instant::now();
+                let call_res = call_tool(&mgr, &params);
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                emit_tool_event(&mgr, &params, &call_res, elapsed_ms);
+                let result = match call_res {
+                    Ok(v) => json!({ "content": [{ "type": "text", "text": tool_text(&params, &v) }] }),
                     Err(e) => json!({
                         "content": [{ "type": "text", "text": json!({ "error": e }).to_string() }],
                         "isError": true,
@@ -121,6 +126,23 @@ fn graph_arg(args: &Value, default: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or(default)
         .to_string()
+}
+
+/// MCP text for terminal tools: only the input command and the compacted
+/// output (plus exit code / raw log line when relevant), not the stats JSON.
+fn tool_text(params: &Value, v: &Value) -> String {
+    let name = params.get("name").and_then(|x| x.as_str()).unwrap_or("");
+    if name == "memhub_exec" {
+        if let Ok(resp) = serde_json::from_value::<exec::ExecResponse>(v.clone()) {
+            return resp.transcript();
+        }
+    }
+    if name == "memhub_compact" {
+        if let Some(out) = v.get("output").and_then(|x| x.as_str()) {
+            return out.to_string();
+        }
+    }
+    v.to_string()
 }
 
 fn call_tool(mgr: &Arc<Manager>, params: &Value) -> Result<Value, String> {
@@ -713,7 +735,7 @@ fn tools() -> Value {
         },
         {
             "name": "memhub_exec",
-            "description": "Run a terminal command in Rust, compact stdout/stderr to preserve critical diagnostics with minimal bloat, persist raw logs on failure/heavy truncation, and record saved tokens globally.",
+            "description": "Run a terminal command through the Rust terminal layer. Returns only `$ command` plus the compacted output (errors/diagnostics kept, noise stripped). Raw log persisted on failure/heavy truncation; savings recorded globally.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -731,7 +753,7 @@ fn tools() -> Value {
         },
         {
             "name": "memhub_compact",
-            "description": "Compact raw terminal output without executing a command, preserving errors/diagnostics and recording saved tokens globally.",
+            "description": "Compact raw terminal output without executing a command. Returns only the compacted output and records saved tokens globally.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -762,3 +784,250 @@ fn tools() -> Value {
 }
 
 pub fn _note_helper(_: &Note, _: &str) {}
+
+fn emit_tool_event(
+    mgr: &Arc<Manager>,
+    params: &Value,
+    call_res: &Result<Value, String>,
+    duration_ms: u64,
+) {
+    let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if tool.is_empty() || tool == "memhub_tokens" || tool == "memhub_graphs" {
+        return;
+    }
+    let args = params.get("arguments").unwrap_or(&Value::Null);
+    let key = graph_arg(args, &mgr.default_key);
+    let agent = args
+        .get("agent")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("MEMHUB_AGENT").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "mcp".to_string());
+    let session = args
+        .get("session")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mcp")
+        .to_string();
+
+    let mut summary = String::new();
+    let mut output = String::new();
+    let mut nodes: Vec<String> = Vec::new();
+    let mut edges: Vec<[String; 2]> = Vec::new();
+    let mut tokens_saved = 0u64;
+    let mut ok = call_res.is_ok();
+
+    if let Ok(v) = call_res {
+        match tool {
+            "memhub_recall" => {
+                summary = args.get("query").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let list = v
+                    .get("rankedHits")
+                    .or_else(|| v.get("nodes"))
+                    .and_then(|x| x.as_array());
+                if let Some(arr) = list {
+                    for item in arr.iter().take(12) {
+                        if let Some(id) = item
+                            .get("id")
+                            .or_else(|| item.get("node").and_then(|n| n.get("id")))
+                            .and_then(|x| x.as_str())
+                        {
+                            nodes.push(id.to_string());
+                        }
+                    }
+                }
+                for w in nodes.windows(2) {
+                    edges.push([w[0].clone(), w[1].clone()]);
+                }
+                tokens_saved = v.get("tokens").and_then(|t| t.get("saved")).and_then(|x| x.as_u64()).unwrap_or(0);
+            }
+            "memhub_find_nodes" => {
+                summary = args.get("query").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if let Some(arr) = v.as_array() {
+                    for item in arr.iter().take(12) {
+                        if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
+                            nodes.push(id.to_string());
+                        }
+                    }
+                }
+            }
+            "memhub_get_node" => {
+                if let Some(id) = v.get("node").and_then(|n| n.get("id")).and_then(|x| x.as_str()) {
+                    summary = v.get("node").and_then(|n| n.get("label")).and_then(|x| x.as_str()).unwrap_or(id).to_string();
+                    nodes.push(id.to_string());
+                    if let Some(nbs) = v.get("neighbors").and_then(|x| x.as_array()) {
+                        for nb in nbs.iter().take(10) {
+                            if let Some(nid) = nb.get("id").and_then(|x| x.as_str()) {
+                                nodes.push(nid.to_string());
+                                edges.push([id.to_string(), nid.to_string()]);
+                            }
+                        }
+                    }
+                }
+            }
+            "memhub_explain" => {
+                let id = v.get("id").and_then(|x| x.as_str()).or_else(|| args.get("id").and_then(|x| x.as_str())).unwrap_or("");
+                summary = v.get("label").and_then(|x| x.as_str()).unwrap_or(id).to_string();
+                if !id.is_empty() {
+                    nodes.push(id.to_string());
+                    if let Some(nbs) = v.get("topNeighbors").or_else(|| v.get("neighbors")).and_then(|x| x.as_array()) {
+                        for nb in nbs.iter().take(10) {
+                            if let Some(nid) = nb.get("id").and_then(|x| x.as_str()) {
+                                nodes.push(nid.to_string());
+                                edges.push([id.to_string(), nid.to_string()]);
+                            }
+                        }
+                    }
+                }
+            }
+            "memhub_path" => {
+                let from = args.get("from").and_then(|x| x.as_str()).unwrap_or("");
+                let to = args.get("to").and_then(|x| x.as_str()).unwrap_or("");
+                summary = format!("{} → {}", from, to);
+                if let Some(arr) = v.get("path").and_then(|x| x.as_array()) {
+                    for item in arr {
+                        let id_opt = item.as_str().or_else(|| item.get("id").and_then(|x| x.as_str()));
+                        if let Some(id) = id_opt {
+                            nodes.push(id.to_string());
+                        }
+                    }
+                    for w in nodes.windows(2) {
+                        edges.push([w[0].clone(), w[1].clone()]);
+                    }
+                }
+            }
+            "memhub_neighborhood" => {
+                let center = v.get("center").and_then(|x| x.as_str()).or_else(|| args.get("id").and_then(|x| x.as_str())).unwrap_or("");
+                summary = center.to_string();
+                if let Some(sub) = v.get("subgraph") {
+                    if let Some(ns) = sub.get("nodes").and_then(|x| x.as_array()) {
+                        for n in ns.iter().take(16) {
+                            if let Some(id) = n.get("id").and_then(|x| x.as_str()) {
+                                nodes.push(id.to_string());
+                            }
+                        }
+                    }
+                    if let Some(es) = sub.get("edges").and_then(|x| x.as_array()) {
+                        for e in es.iter().take(24) {
+                            if let (Some(s), Some(t)) = (
+                                e.get("source").and_then(|x| x.as_str()),
+                                e.get("target").and_then(|x| x.as_str()),
+                            ) {
+                                edges.push([s.to_string(), t.to_string()]);
+                            }
+                        }
+                    }
+                }
+            }
+            "memhub_save_note" => {
+                summary = args.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if let Some(p) = v.get("parent").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    nodes.push(p.to_string());
+                }
+            }
+            "memhub_create_node" => {
+                summary = v.get("label").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
+                    nodes.push(id.to_string());
+                }
+            }
+            "memhub_link_nodes" => {
+                if let (Some(s), Some(t)) = (
+                    v.get("source").and_then(|x| x.as_str()),
+                    v.get("target").and_then(|x| x.as_str()),
+                ) {
+                    summary = format!("{} → {}", s, t);
+                    nodes.push(s.to_string());
+                    nodes.push(t.to_string());
+                    edges.push([s.to_string(), t.to_string()]);
+                }
+            }
+            "memhub_exec" => {
+                summary = args.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                output = v.get("output").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                tokens_saved = v.get("stats").and_then(|s| s.get("savedTokens")).and_then(|x| x.as_u64()).unwrap_or(0);
+                ok = v.get("exitCode").and_then(|x| x.as_i64()).unwrap_or(0) == 0;
+            }
+            "memhub_compact" => {
+                summary = args.get("command").and_then(|x| x.as_str()).unwrap_or("stdin").to_string();
+                output = v.get("output").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                tokens_saved = v.get("stats").and_then(|s| s.get("savedTokens")).and_then(|x| x.as_u64()).unwrap_or(0);
+                ok = args.get("exit_code").or_else(|| args.get("exitCode")).and_then(|x| x.as_i64()).unwrap_or(0) == 0;
+            }
+            "memhub_god_nodes" => {
+                summary = "top hubs".to_string();
+                if let Some(arr) = v.get("godNodes").and_then(|x| x.as_array()) {
+                    for n in arr.iter().take(10) {
+                        if let Some(id) = n.get("id").and_then(|x| x.as_str()) {
+                            nodes.push(id.to_string());
+                        }
+                    }
+                }
+            }
+            "memhub_analyze" => {
+                summary = "graph summary".to_string();
+                if let Some(arr) = v.get("godNodes").and_then(|x| x.as_array()) {
+                    for n in arr.iter().take(8) {
+                        if let Some(id) = n.get("id").and_then(|x| x.as_str()) {
+                            nodes.push(id.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {
+                summary = tool.to_string();
+            }
+        }
+    } else if let Err(e) = call_res {
+        summary = e.clone();
+    }
+
+    let _ = events::emit(
+        &mgr.data_dir,
+        ActivityEvent {
+            agent,
+            session,
+            graph: key,
+            tool: tool.to_string(),
+            summary,
+            nodes,
+            edges,
+            output,
+            tokens_saved,
+            duration_ms,
+            ok,
+            ..Default::default()
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_tool_text_is_input_plus_compacted_output() {
+        let params = json!({ "name": "memhub_exec" });
+        let v = serde_json::to_value(exec::ExecResponse {
+            command: "cargo test".into(),
+            exit_code: 101,
+            duration_ms: 12,
+            output: "[2 passed tests omitted]\nerror[E0308]: mismatched types".into(),
+            raw_log_path: Some("/tmp/x.log".into()),
+            stats: Default::default(),
+        })
+        .unwrap();
+        assert_eq!(
+            tool_text(&params, &v),
+            "$ cargo test\n[2 passed tests omitted]\nerror[E0308]: mismatched types\n[exit 101]\n[raw log: /tmp/x.log]"
+        );
+        let cp = json!({ "name": "memhub_compact" });
+        let cv = json!({ "output": "[2 passed tests omitted]\nerror: boom", "stats": {} });
+        assert_eq!(tool_text(&cp, &cv), "[2 passed tests omitted]\nerror: boom");
+        let other = json!({ "name": "memhub_stats" });
+        assert_eq!(tool_text(&other, &json!({ "nodes": 1 })), "{\"nodes\":1}");
+    }
+}

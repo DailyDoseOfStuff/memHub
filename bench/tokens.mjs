@@ -23,10 +23,25 @@
 // Uses Node >=22 built-ins only.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+function authHeaders(extra) {
+  let token = (process.env.MEMHUB_TOKEN || '').trim();
+  if (!token) {
+    for (const dir of [process.env.MEMHUB_DATA, path.join(HERE, '..', 'server', 'data'), path.join(os.homedir(), '.memhub-graph')]) {
+      if (!dir) continue;
+      try { token = fs.readFileSync(path.join(dir, 'auth-token'), 'utf8').trim(); } catch { /* next */ }
+      if (token) break;
+    }
+  }
+  const out = { ...(extra || {}) };
+  if (token) out['X-MemHub-Token'] = token;
+  return out;
+}
 const CHAR_TOKEN = 4;
 const FILE_READ_TOKENS = 1500;
 
@@ -106,7 +121,7 @@ async function get(baseUrl, pathname, timeoutMs, graph) {
     ? baseUrl + pathname + (pathname.includes('?') ? '&' : '?') + 'graph=' + encodeURIComponent(graph)
     : baseUrl + pathname;
   const res = await fetch(url, {
-    headers: { Accept: 'application/json' },
+    headers: authHeaders({ Accept: 'application/json' }),
     signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();

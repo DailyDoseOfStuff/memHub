@@ -25,7 +25,7 @@ memHub gives any AI model one shared, persistent memory: a knowledge graph of pr
 +-------------------------------+-------------------------------+
 | server/src/api.js  --  REST routes on 127.0.0.1:4777          |
 +-------------------------------^-------------------------------+
-                                | http, JSON (CORS open)
+                                | http, JSON (token required, no CORS)
 +-------------------------------+-------------------------------+
 | browser: web/ SPA (Obsidian-style graph, notes panel)         |
 | http://127.0.0.1:4777                                         |
@@ -119,6 +119,27 @@ In `~/.gemini/antigravity-ide/mcp_config.json` (standard `mcpServers` shape):
 
 The Antigravity app (non-IDE) manages MCP servers through its in-app store; use
 the same command there.
+
+## Freebuff Desktop
+
+In `~/.agents/mcp.json` (standard `mcpServers` shape; the desktop app reads this
+file, but new connectors start disabled, so enable `memhub` under Settings >
+Connectors after adding it):
+
+```json
+{
+  "mcpServers": {
+    "memhub": {
+      "command": "node",
+      "args": ["<path-to-memhub>\\server\\src\\mcp.js"],
+      "env": {
+        "MEMHUB_AGENT": "freebuff",
+        "MEMHUB_DATA": "<path-to-data-dir>"
+      }
+    }
+  }
+}
+```
 
 ## Gemini CLI
 
@@ -228,6 +249,6 @@ Then open `http://127.0.0.1:4777`. The UI reads and writes the same store that e
 
 ## Notes
 
-- Everything is local-only: `127.0.0.1:4777`, no authentication. Do not expose it to the network (no port forwarding, no public reverse proxy).
+- Everything is local-only: `127.0.0.1:4777` with a per-install API token (`<data>/auth-token`). Do not expose it to the network (no port forwarding, no public reverse proxy).
 - Backups: `POST /api/backup`, or `.\client\memHub.ps1 backup` from the `memHub/` folder. Writes an immediate full copy to `server/data/backup-<ISO>.json`.
 - The MCP server talks to the store directly, so MCP tools work even when the web server is not running.

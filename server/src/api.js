@@ -5,8 +5,15 @@ const graph = require('./graph');
 const embedModule = require('./embed');
 const analyze = require('./analyze');
 const exporter = require('./export');
+const auth = require('./auth');
+const { DATA_DIR } = require('./paths');
 
 const BODY_LIMIT = 2 * 1024 * 1024;
+const TOKEN = auth.ensureToken();
+const SAFE_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Cache-Control': 'no-store',
+};
 
 // /api/graph response cache: the serialized payload is rebuilt only when the
 // store's graph revision changes (see store.graphRev). The ?rev= comparison is
@@ -19,9 +26,7 @@ let cachedRev = -1;
 function respond(res, code, obj) {
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    ...SAFE_HEADERS,
   });
   res.end(JSON.stringify(obj));
 }
@@ -29,9 +34,7 @@ function respond(res, code, obj) {
 function respondRaw(res, code, contentType, body, filename) {
   const headers = {
     'Content-Type': contentType,
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    ...SAFE_HEADERS,
   };
   if (filename) headers['Content-Disposition'] = `attachment; filename="${filename}"`;
   res.writeHead(code, headers);
@@ -124,13 +127,21 @@ async function handle(req, res, url) {
   const method = req.method;
   try {
     if (method === 'OPTIONS') {
-      res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type',
-      });
+      // No CORS headers on purpose: cross-origin browser calls must fail.
+      res.writeHead(204, SAFE_HEADERS);
       res.end();
       return;
+    }
+
+    const denied = auth.check(req, TOKEN);
+    if (denied) return respond(res, denied.code, { error: denied.error });
+
+    if (method === 'POST') {
+      const length = Number(req.headers['content-length'] || 0);
+      const type = String(req.headers['content-type'] || '').toLowerCase();
+      if ((length > 0 || req.headers['transfer-encoding']) && !type.startsWith('application/json')) {
+        return respond(res, 415, { error: 'Content-Type must be application/json' });
+      }
     }
 
     let path = url.pathname;
@@ -183,10 +194,7 @@ async function handle(req, res, url) {
       }
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type',
-        'Cache-Control': 'no-cache',
+        ...SAFE_HEADERS,
       });
       return res.end(graphCacheJson);
     }

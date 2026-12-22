@@ -43,10 +43,13 @@ function freePort() {
   });
 }
 
+const TOKEN = 'ui100k-token-0123456789abcdef0123456789abcdef';
+
 function req(port, method, urlPath, body) {
   return new Promise((resolve, reject) => {
     const payload = body !== undefined ? Buffer.from(JSON.stringify(body)) : null;
-    const headers = payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {};
+    const headers = { 'X-MemHub-Token': TOKEN };
+    if (payload) Object.assign(headers, { 'Content-Type': 'application/json', 'Content-Length': payload.length });
     const r = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
@@ -298,6 +301,7 @@ async function testLiveServerBinaryAndLedger() {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'memhub-ui100k-'));
   const port = await freePort();
   const proc = spawn(BIN, ['serve', '--port', String(port), '--data', dataDir], {
+    env: { ...process.env, MEMHUB_TOKEN: TOKEN, MEMHUB_ALLOW_EXEC: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
@@ -473,7 +477,7 @@ async function testLiveServerBinaryAndLedger() {
     const mcpRes = spawnSync(BIN, ['mcp', '--data', dataDir], {
       input: mcpMsgs.map((m) => JSON.stringify(m)).join('\n') + '\n',
       encoding: 'utf8',
-      env: { ...process.env, MEMHUB_DATA: dataDir, MEMHUB_GRAPH: 'alpha' },
+      env: { ...process.env, MEMHUB_DATA: dataDir, MEMHUB_GRAPH: 'alpha', MEMHUB_TOKEN: TOKEN },
     });
     assert.strictEqual(mcpRes.status, 0, mcpRes.stderr);
     const lines = mcpRes.stdout.trim().split('\n').map((l) => JSON.parse(l));

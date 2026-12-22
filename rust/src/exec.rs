@@ -54,6 +54,28 @@ pub struct ExecResponse {
     pub stats: CompactStats,
 }
 
+impl ExecResponse {
+    /// Agent-facing view: only the input command and the compacted output,
+    /// plus the exit code and raw log line when they matter.
+    pub fn transcript(&self) -> String {
+        let mut out = format!("$ {}", self.command);
+        let body = self.output.trim_end_matches(['\r', '\n']);
+        if !body.is_empty() {
+            out.push('\n');
+            out.push_str(body);
+        }
+        if self.exit_code != 0 {
+            out.push_str(&format!("\n[exit {}]", self.exit_code));
+        }
+        if let Some(p) = &self.raw_log_path {
+            if !p.is_empty() && !self.output.contains(p.as_str()) {
+                out.push_str(&format!("\n[raw log: {}]", p));
+            }
+        }
+        out
+    }
+}
+
 #[cfg(windows)]
 fn looks_like_powershell(command: &str) -> bool {
     let trimmed = command.trim_start();
@@ -334,6 +356,43 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn transcript_is_input_plus_compacted_output() {
+        let ok = ExecResponse {
+            command: "cargo test".into(),
+            exit_code: 0,
+            duration_ms: 5,
+            output: "[2 passed tests omitted]\nerror[E0308]: mismatched types\n".into(),
+            raw_log_path: None,
+            stats: CompactStats::default(),
+        };
+        assert_eq!(
+            ok.transcript(),
+            "$ cargo test\n[2 passed tests omitted]\nerror[E0308]: mismatched types"
+        );
+        let plain = ExecResponse { command: "true".into(), output: String::new(), ..ok.clone() };
+        assert_eq!(plain.transcript(), "$ true");
+        let fail = ExecResponse {
+            command: "cargo test".into(),
+            exit_code: 101,
+            output: "error: boom".into(),
+            raw_log_path: Some("/tmp/x.log".into()),
+            ..ok.clone()
+        };
+        assert_eq!(
+            fail.transcript(),
+            "$ cargo test\nerror: boom\n[exit 101]\n[raw log: /tmp/x.log]"
+        );
+        let named = ExecResponse {
+            output: "error: boom\n[raw log: /tmp/x.log]".into(),
+            ..fail
+        };
+        assert_eq!(
+            named.transcript(),
+            "$ cargo test\nerror: boom\n[raw log: /tmp/x.log]\n[exit 101]"
+        );
     }
 
     #[test]

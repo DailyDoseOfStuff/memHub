@@ -5,6 +5,7 @@
 
 const { spawn } = require('child_process');
 const fs = require('fs');
+const http = require('http');
 const os = require('os');
 const path = require('path');
 const assert = require('assert/strict');
@@ -13,11 +14,13 @@ const PORT = Number(process.env.MEMHUB_TEST_PORT || 4793);
 const BASE = `http://127.0.0.1:${PORT}`;
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'memhub-test-'));
 const STORE = path.join(DATA, 'store.json');
+const TOKEN = 'test-token-0123456789abcdef0123456789abcdef';
 const ENV = {
   ...process.env,
   MEMHUB_PORT: String(PORT),
   MEMHUB_DATA: DATA,
   MEMHUB_NO_EMBED: '1',
+  MEMHUB_TOKEN: TOKEN,
   // This suite is the JS reference conformance test; keep the optional Rust
   // engine from taking over even when its release binary is present.
   MEMHUB_ENGINE: 'node',
@@ -46,10 +49,13 @@ async function t(name, fn) {
 
 function wait(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+const AUTH = { 'X-MemHub-Token': TOKEN };
+function hf(extra) { return { ...AUTH, ...(extra || {}) }; }
+
 async function j(method, path, body, expect) {
   const res = await fetch(BASE + path, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : {},
+    headers: hf(body ? { 'Content-Type': 'application/json' } : {}),
     body: body ? JSON.stringify(body) : undefined,
   });
   if (expect) assert.equal(res.status, expect, `${method} ${path} -> ${res.status}`);
@@ -91,13 +97,50 @@ async function main() {
     const { json, headers } = await j('GET', '/api/health', null, 200);
     assert.equal(json.ok, true);
     assert.equal(json.counts.nodes, 0);
-    assert.equal(headers.get('access-control-allow-origin'), '*');
+    assert.equal(headers.get('access-control-allow-origin'), null);
+    assert.equal(headers.get('x-content-type-options'), 'nosniff');
   });
 
-  await t('CORS preflight: OPTIONS -> 204', async () => {
+  await t('security: API requires token', async () => {
+    const none = await fetch(`${BASE}/api/health`);
+    assert.equal(none.status, 401);
+    const wrong = await fetch(`${BASE}/api/health`, { headers: { 'X-MemHub-Token': 'nope' } });
+    assert.equal(wrong.status, 401);
+  });
+
+  await t('security: cross-origin Origin rejected', async () => {
+    const res = await fetch(`${BASE}/api/health`, { headers: hf({ Origin: 'http://evil.example' }) });
+    assert.equal(res.status, 403);
+    const same = await fetch(`${BASE}/api/health`, { headers: hf({ Origin: BASE }) });
+    assert.equal(same.status, 200);
+  });
+
+  await t('security: DNS-rebinding Host rejected', async () => {
+    const status = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port: PORT, path: '/api/health', method: 'GET', headers: hf({ Host: 'evil.example' }) }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(status, 403);
+  });
+
+  await t('security: non-JSON write rejected', async () => {
+    const res = await fetch(`${BASE}/api/node`, {
+      method: 'POST',
+      headers: hf({ 'Content-Type': 'text/plain' }),
+      body: JSON.stringify({ type: 'concept', label: 'form-csrf' }),
+    });
+    assert.equal(res.status, 415);
+  });
+
+  await t('OPTIONS: 204 with no CORS grant', async () => {
     const res = await fetch(`${BASE}/api/health`, { method: 'OPTIONS' });
     assert.equal(res.status, 204);
-    assert.equal(res.headers.get('access-control-allow-methods').includes('DELETE'), true);
+    assert.equal(res.headers.get('access-control-allow-origin'), null);
+    assert.equal(res.headers.get('access-control-allow-methods'), null);
   });
 
   let projA, projB;
@@ -143,7 +186,7 @@ async function main() {
   });
 
   await t('note POST: invalid -> 400, db untouched', async () => {
-    const res = await fetch(`${BASE}/api/notes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{oops' });
+    const res = await fetch(`${BASE}/api/notes`, { method: 'POST', headers: hf({ 'Content-Type': 'application/json' }), body: '{oops' });
     assert.equal(res.status, 400);
     const { json } = await j('GET', '/api/health', null, 200);
     assert.equal(json.counts.notes, 1);
@@ -355,7 +398,7 @@ async function main() {
 
   await t('413: oversized body rejected, server alive', async () => {
     const big = '{"text":"' + 'x'.repeat(2 * 1024 * 1024) + '"}';
-    const res = await fetch(`${BASE}/api/notes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: big });
+    const res = await fetch(`${BASE}/api/notes`, { method: 'POST', headers: hf({ 'Content-Type': 'application/json' }), body: big });
     assert.equal(res.status, 413);
     const h = await j('GET', '/api/health', null, 200);
     assert.equal(h.json.ok, true);
@@ -365,10 +408,15 @@ async function main() {
     const idx = await fetch(`${BASE}/`);
     assert.equal(idx.status, 200);
     assert.equal(idx.headers.get('content-type').includes('text/html'), true);
+    const html = await idx.text();
+    assert.equal(html.includes(TOKEN), true, 'HTML should carry the API token');
+    assert.equal(html.includes('X-MemHub-Token'), true);
+    assert.equal(idx.headers.get('x-frame-options'), 'DENY');
     const css = await fetch(`${BASE}/style.css`);
     assert.equal(css.status, 200);
     const js = await fetch(`${BASE}/app.js`);
     assert.equal(js.status, 200);
+    assert.equal((await js.text()).includes(TOKEN), false, 'token must not be served in JS');
     const nf = await fetch(`${BASE}/nope.js`);
     assert.equal(nf.status, 404);
     const bad = await fetch(`${BASE}/`, { method: 'POST' });
@@ -844,20 +892,20 @@ async function main() {
   });
 
   await t('/api/export: json/svg/graphml/cypher/wiki shapes', async () => {
-    const json = await fetch(BASE + '/api/export?format=json');
+    const json = await fetch(BASE + '/api/export?format=json', { headers: hf() });
     assert.equal(json.status, 200);
     const jd = await json.json();
     assert.equal(Array.isArray(jd.nodes) && jd.nodes.length > 0, true);
     assert.equal(Array.isArray(jd.edges) && jd.edges.length > 0, true);
     assert.equal(jd.edges.every((e) => e.confidence === 'EXTRACTED' || e.confidence === 'INFERRED'), true);
-    const svg = await (await fetch(BASE + '/api/export?format=svg')).text();
+    const svg = await (await fetch(BASE + '/api/export?format=svg', { headers: hf() })).text();
     assert.equal(svg.startsWith('<svg'), true);
     assert.equal(svg.includes('</svg>'), true);
-    const gml = await (await fetch(BASE + '/api/export?format=graphml')).text();
+    const gml = await (await fetch(BASE + '/api/export?format=graphml', { headers: hf() })).text();
     assert.equal(gml.includes('<graphml') && gml.includes('</graphml>'), true);
-    const cy = await (await fetch(BASE + '/api/export?format=cypher')).text();
+    const cy = await (await fetch(BASE + '/api/export?format=cypher', { headers: hf() })).text();
     assert.equal(cy.includes('MERGE (n:Node'), true);
-    const wiki = await (await fetch(BASE + '/api/export?format=wiki')).json();
+    const wiki = await (await fetch(BASE + '/api/export?format=wiki', { headers: hf() })).json();
     assert.equal(Object.keys(wiki).some((f) => f.endsWith('.md')), true);
   });
 

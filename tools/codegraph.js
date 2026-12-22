@@ -17,6 +17,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const auth = require('../server/src/auth');
 
 const BASE = process.env.MEMHUB_URL || 'http://127.0.0.1:4777';
 const argv = process.argv.slice(2);
@@ -68,7 +69,7 @@ async function api(method, p, body) {
   let lastErr;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      const headers = body ? { 'Content-Type': 'application/json' } : {};
+      const headers = auth.headers(body ? { 'Content-Type': 'application/json' } : {});
       if (GRAPH) headers['X-MemHub-Graph'] = GRAPH;
       const res = await fetch(BASE + p, {
         method,

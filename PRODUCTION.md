@@ -4,9 +4,9 @@ State of `master` at `26e77ed`. Ordered by priority.
 
 ## P0: blockers
 
-- [ ] Harden the HTTP API in both servers (`rust/src/http.rs`, `server/src/`): require a per-install auth token on `/api/*`, validate `Host` and `Origin`, drop the wildcard CORS header, and require `Content-Type: application/json` on writes.
-- [ ] Make command execution over HTTP opt-in and off by default.
-- [ ] Add tests that prove unauthenticated and cross-origin requests are rejected.
+- [x] Harden the HTTP API in both servers (`rust/src/http.rs`, `server/src/`): require a per-install auth token on `/api/*`, validate `Host` and `Origin`, drop the wildcard CORS header, and require `Content-Type: application/json` on writes.
+- [x] Make command execution over HTTP opt-in and off by default (`MEMHUB_ALLOW_EXEC=1`).
+- [x] Add tests that prove unauthenticated and cross-origin requests are rejected (see `test.js` security tests).
 - [ ] Do not run `memhubd serve` or `npm start` on a machine used for web browsing until the items above are done.
 - [ ] Merge the lost-writes fix (PR 1) or close it with proof the bug is gone. Add a restart-and-reload persistence test.
 - [ ] Protect `master`: pull request required, no force pushes, required checks.
@@ -15,7 +15,7 @@ State of `master` at `26e77ed`. Ordered by priority.
 
 - [ ] CI on a self-hosted runner (none is registered): `npm test`, `cargo test --release`, `npm run test:ui`, `node tools/parity.js`, `node tests/ui-100k.js`.
 - [ ] Do not run fork pull requests on the self-hosted runner: the repository is public.
-- [ ] Fix `npm audit` findings (5 high, 1 moderate), including `sharp` through `@xenova/transformers`.
+- [x] Fix `npm audit` findings (5 high, 1 moderate), including `sharp` through `@xenova/transformers` (`overrides` in `package.json`, audit now 0 vulnerabilities).
 - [ ] Rebase and merge auto-update (PR 4). It conflicts with `master`. Decide on signed tags or releases so installs do not run every push.
 - [ ] Fix the flaky test "MCP: one-shot save_note flushes to disk".
 - [ ] Bump the version (still 2.1.0) and add CHANGELOG and README entries for analysis, export, exec and token compaction.

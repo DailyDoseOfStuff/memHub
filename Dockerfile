@@ -21,6 +21,6 @@ RUN mkdir -p /data
 EXPOSE 4777
 
 HEALTHCHECK --interval=30s --timeout=3s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:4777/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+  CMD node -e "const fs=require('fs');const t=(process.env.MEMHUB_TOKEN||fs.readFileSync('/data/auth-token','utf8')).trim();fetch('http://127.0.0.1:4777/api/health',{headers:{'X-MemHub-Token':t}}).then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 CMD ["node", "server/src/index.js"]

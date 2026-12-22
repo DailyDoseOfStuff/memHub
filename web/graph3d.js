@@ -727,6 +727,7 @@
       this._bounds = null;
       this._lastLodLabel = '';
       this._lodState = computeLodState(0, false);
+      this._pathPulses = [];
 
       this.kg = new root.ForceGraph3D(container);
       this.kg.backgroundColor('rgba(0,0,0,0)').showNavInfo(false)
@@ -1171,11 +1172,68 @@
       }
     }
 
+    pulsePath(nodeIds, edges, color, dur) {
+      const THREE = getThree();
+      const scene = this.kg && typeof this.kg.scene === 'function' ? this.kg.scene() : null;
+      if (!THREE || !scene) return;
+      const nodes = [];
+      const seen = new Set();
+      const pick = (id) => {
+        if (seen.has(id)) return this._nodesById.get(id) || null;
+        const n = this._nodesById.get(id);
+        if (!n || !Number.isFinite(n.x)) return null;
+        seen.add(id);
+        nodes.push(n);
+        return n;
+      };
+      for (const id of nodeIds || []) pick(id);
+      if (!nodes.length) return;
+      const pairs = [];
+      for (const pair of edges || []) {
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const a = pick(pair[0]), b = pick(pair[1]);
+        if (a && b && a !== b) pairs.push([a, b]);
+      }
+      if (!pairs.length && nodes.length > 1) {
+        for (let i = 1; i < nodes.length; i++) pairs.push([nodes[i - 1], nodes[i]]);
+      }
+      const t = nowMs();
+      const ms = Math.max(400, dur || 2400);
+      const col = new THREE.Color(color || '#22d3ee');
+      let line = null;
+      const rings = [];
+      try {
+        if (pairs.length) {
+          const pos = new Float32Array(pairs.length * 6);
+          for (let i = 0; i < pairs.length; i++) {
+            const [a, b] = pairs[i];
+            pos.set([a.x, a.y, a.z, b.x, b.y, b.z], i * 6);
+          }
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+          const mat = new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false });
+          line = new THREE.LineSegments(geo, mat);
+          scene.add(line);
+        }
+        if (!this._pulseRingGeo) this._pulseRingGeo = new THREE.RingGeometry(0.82, 1.0, 28);
+        for (const n of nodes.slice(0, 12)) {
+          const rm = new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending });
+          const ring = new THREE.Mesh(this._pulseRingGeo, rm);
+          ring.position.set(n.x, n.y, n.z);
+          scene.add(ring);
+          rings.push({ ring, node: n });
+        }
+      } catch { return; }
+      if (!line && !rings.length) return;
+      this._pathPulses.push({ start: t, dur: ms, line, rings });
+      if (this._active) { this.resume(); this._startAnimLoop(); }
+    }
+
     _startAnimLoop() {
       if (this._animRaf) return;
       const tick = () => {
         this._animRaf = null;
-        if (!this._nodeAnims.size || !this._active) return;
+        if ((!this._nodeAnims.size && !this._pathPulses.length) || !this._active) return;
         const now = nowMs();
         const b = this._batch;
         const cam = this.kg && typeof this.kg.camera === 'function' ? this.kg.camera() : null;
@@ -1216,9 +1274,34 @@
             this._nodeAnims.delete(id);
           }
         }
+        for (let pi = this._pathPulses.length - 1; pi >= 0; pi--) {
+          const p = this._pathPulses[pi];
+          const prog = Math.min(1, (now - p.start) / p.dur);
+          const fade = Math.pow(1 - prog, 1.35);
+          if (p.line && p.line.material) p.line.material.opacity = fade * (0.75 + 0.25 * Math.sin(now * 0.012));
+          for (const r of p.rings) {
+            const n = r.node;
+            if (Number.isFinite(n.x)) r.ring.position.set(n.x, n.y, n.z);
+            const idx = b && b.idxById.has(n.id) ? b.idxById.get(n.id) : -1;
+            const base = idx >= 0 ? b.radii[idx] : 6;
+            const s = base * (1.2 + prog * 5.5);
+            r.ring.scale.set(s, s, s);
+            if (cam) r.ring.quaternion.copy(cam.quaternion);
+            if (r.ring.material) r.ring.material.opacity = fade * 0.9;
+          }
+          if (prog >= 1) {
+            if (p.line) {
+              try { scene.remove(p.line); p.line.geometry.dispose(); p.line.material.dispose(); } catch {}
+            }
+            for (const r of p.rings) {
+              try { if (scene) scene.remove(r.ring); r.ring.material.dispose(); } catch {}
+            }
+            this._pathPulses.splice(pi, 1);
+          }
+        }
         if (touchedAnim && b && b.animAttr) b.animAttr.needsUpdate = true;
         if (touchedPin && b && b.pinAttr) b.pinAttr.needsUpdate = true;
-        if (this._nodeAnims.size) {
+        if (this._nodeAnims.size || this._pathPulses.length) {
           this.resume();
           this._animRaf = requestAnimationFrame(tick);
         } else {
@@ -1238,6 +1321,15 @@
         }
       }
       this._nodeAnims.clear();
+      for (const p of this._pathPulses) {
+        if (p.line) {
+          try { if (scene) scene.remove(p.line); p.line.geometry.dispose(); p.line.material.dispose(); } catch {}
+        }
+        for (const r of p.rings) {
+          try { if (scene) scene.remove(r.ring); r.ring.material.dispose(); } catch {}
+        }
+      }
+      this._pathPulses.length = 0;
       if (this._pulseRingGeo) {
         try { this._pulseRingGeo.dispose(); } catch {}
         this._pulseRingGeo = null;

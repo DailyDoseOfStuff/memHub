@@ -10,6 +10,17 @@
   updates. `npm run build:ui`, `npm run test:ui`, `npm run bench:ui`.
 - `bench/ui-seed.mjs` and `bench/ui.mjs`: synthetic large graphs and a timing
   run for the renderer.
+- Terminal layer: `memhub run -- <cmd>` and MCP `memhub_exec` return only the
+  input command plus compacted output, and MCP `memhub_compact` returns only
+  the compacted text. The Rust compactor strips ANSI, progress bars, compiler
+  and log noise while keeping errors and diagnostics; raw logs persist on
+  failure, and saved tokens land in the global ledger. HTTP `POST /api/compact`
+  and opt-in `POST /api/exec` mirror it.
+- Live agent activity feed on `/` and `/classic.html`: per-session colours,
+  project filter, failures in red, per-session call/token totals, and
+  expandable terminal rows with the compacted output. The Rust server pushes
+  events over `GET /api/events/wait` (long-poll); the feed falls back to
+  polling.
 
 ### Changed
 
