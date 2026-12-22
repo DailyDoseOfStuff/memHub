@@ -13,6 +13,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 
+const TOKEN = 'parity-token-0123456789abcdef0123456789abcdef';
 const ROOT = path.join(__dirname, '..');
 const DIM = 384;
 const N = 120;
@@ -75,7 +76,7 @@ function sleep(ms) {
 }
 
 async function getJson(url) {
-  const res = await fetch(url);
+  const res = await fetch(url, { headers: { 'X-MemHub-Token': TOKEN } });
   if (!res.ok) throw new Error(`${url} -> ${res.status}`);
   return res.json();
 }
@@ -136,9 +137,9 @@ async function main() {
   let code = 0;
   try {
     start(process.execPath, [path.join(ROOT, 'server', 'src', 'index.js')], {
-      MEMHUB_DATA: jsDir, MEMHUB_PORT: String(jsPort), MEMHUB_ENGINE: 'node', MEMHUB_NO_EMBED: '1',
+      MEMHUB_DATA: jsDir, MEMHUB_PORT: String(jsPort), MEMHUB_ENGINE: 'node', MEMHUB_NO_EMBED: '1', MEMHUB_TOKEN: TOKEN,
     });
-    start(rust, ['serve', '--data', rustDir, '--port', String(rustPort)], { MEMHUB_GRAPH: 'default' });
+    start(rust, ['serve', '--data', rustDir, '--port', String(rustPort)], { MEMHUB_GRAPH: 'default', MEMHUB_TOKEN: TOKEN });
 
     await Promise.all([waitHealthy(jsPort), waitHealthy(rustPort)]);
     const [a, b] = await Promise.all([waitLayout(jsPort), waitLayout(rustPort)]);

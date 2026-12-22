@@ -15,13 +15,29 @@
 // Output: bench/results/<label>.json and bench/results/<label>.md
 
 import { execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
 const IS_WIN = process.platform === 'win32';
+
+function authHeaders(extra) {
+  let token = (process.env.MEMHUB_TOKEN || '').trim();
+  if (!token) {
+    for (const dir of [process.env.MEMHUB_DATA, path.join(REPO_ROOT, 'server', 'data'), path.join(os.homedir(), '.memhub-graph')]) {
+      if (!dir) continue;
+      try { token = fs.readFileSync(path.join(dir, 'auth-token'), 'utf8').trim(); } catch { /* next */ }
+      if (token) break;
+    }
+  }
+  const out = { ...(extra || {}) };
+  if (token) out['X-MemHub-Token'] = token;
+  return out;
+}
 
 const DEFAULTS = {
   cmd: 'node server/src/index.js',
@@ -208,7 +224,7 @@ function tail(s, max = 4000) {
 async function request(baseUrl, pathname, timeoutMs) {
   const t0 = performance.now();
   const res = await fetch(baseUrl + pathname, {
-    headers: { Accept: 'application/json' },
+    headers: authHeaders({ Accept: 'application/json' }),
     signal: AbortSignal.timeout(timeoutMs),
   });
   const buf = Buffer.from(await res.arrayBuffer());
@@ -224,7 +240,10 @@ async function request(baseUrl, pathname, timeoutMs) {
 
 async function probeHealth(baseUrl, timeoutMs = 1000) {
   try {
-    const res = await fetch(baseUrl + '/api/health', { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetch(baseUrl + '/api/health', {
+      headers: authHeaders(),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -370,6 +389,10 @@ async function main() {
       const env = { ...process.env, MEMHUB_PORT: String(port) };
       if (opts.dataDir) env.MEMHUB_DATA = opts.dataDir;
       if (opts.noEmbed) env.MEMHUB_NO_EMBED = '1';
+      if (!env.MEMHUB_TOKEN) {
+        env.MEMHUB_TOKEN = 'bench-' + crypto.randomBytes(24).toString('hex');
+        process.env.MEMHUB_TOKEN = env.MEMHUB_TOKEN;
+      }
       for (const [k, v] of opts.env) env[k] = v;
 
       const spawnOpts = {

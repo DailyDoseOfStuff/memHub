@@ -6,3 +6,5 @@ server/data/
 rust/target/
 *.local.md
 rust/ui/target/
+.serena/
+.freebuff/

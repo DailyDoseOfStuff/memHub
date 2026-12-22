@@ -1,5 +1,6 @@
 use core::cell::UnsafeCell;
 use core::f32::consts::TAU;
+use std::collections::BTreeMap;
 
 pub const STRIDE: usize = 9;
 pub const KIND_DUST: f32 = 8.0;
@@ -14,6 +15,68 @@ const EDGE_DRAW_CAP: usize = 40_000;
 pub const DIRTY_VERTS: u32 = 1;
 pub const DIRTY_LINES: u32 = 2;
 pub const DIRTY_SEL: u32 = 4;
+const MAX_PULSES: usize = 256;
+const MAX_FLASHES: usize = 128;
+const TRAIL_HALFLIFE_MS: f32 = 90_000.0;
+const TRAIL_MAX_AGE_MS: f64 = 420_000.0;
+const TRAIL_MIN: f32 = 0.03;
+const MAX_ANIMS: usize = 64;
+const ANIM_HOP_MS: f64 = 420.0;
+const ANIM_BURST_MS: f64 = 900.0;
+const ANIM_HOLD_MS: f64 = 2000.0;
+const ANIM_FADE_MS: f64 = 300.0;
+
+/// One agent event's path animation. Every event owns its own clock and color,
+/// so paths from all agents animate side by side. Sequential paths carry one
+/// wave comet per edge; burst paths (one node with no edges) run all edges at
+/// once. After the wave completes, comets keep lapping and the path keeps
+/// pulsing for a hold period, then fades out.
+#[derive(Clone)]
+pub struct PathAnim {
+    nodes: Vec<u32>,
+    edges: Vec<(u32, u32)>,
+    hue: u8,
+    born: f64,
+    hop_ms: f64,
+    travel_ms: f64,
+    hold_ms: f64,
+}
+
+#[derive(Clone, Copy)]
+struct EdgePulse {
+    u: u32,
+    v: u32,
+    born: f64,
+    dur: f64,
+    hue: u8,
+}
+
+#[derive(Clone, Copy)]
+struct NodeFlash {
+    i: u32,
+    born: f64,
+    dur: f64,
+    hue: u8,
+}
+
+const PULSE_PAL: [[f32; 3]; 12] = [
+    [0.13, 0.83, 0.93], // #22d3ee
+    [0.24, 1.0, 0.56],  // #3dff8f
+    [1.0, 0.71, 0.28],  // #ffb547
+    [1.0, 0.31, 0.48],  // #ff4f7a
+    [0.65, 0.55, 0.98], // #a78bfa
+    [0.96, 0.45, 0.71], // #f472b6
+    [0.38, 0.65, 0.98], // #60a5fa
+    [0.98, 0.80, 0.08], // #facc15
+    [0.18, 0.83, 0.75], // #2dd4bf
+    [0.98, 0.57, 0.24], // #fb923c
+    [0.75, 0.52, 0.99], // #c084fc
+    [0.97, 0.44, 0.44], // #f87171
+];
+
+fn pulse_rgb(hue: u8) -> [f32; 3] {
+    PULSE_PAL[(hue as usize) % PULSE_PAL.len()]
+}
 
 #[derive(Default)]
 pub struct Cam {
@@ -65,12 +128,23 @@ pub struct State {
     travel: f32,
     w: f32,
     h: f32,
-    last_t: f64,
+    pub last_t: f64,
     tick: u32,
     pub dirty: u32,
     pub orphans: u32,
     pub maxdeg: u32,
     pub points: usize,
+    edge_pulses: Vec<EdgePulse>,
+    node_flashes: Vec<NodeFlash>,
+    path_anims: Vec<PathAnim>,
+    id_map: BTreeMap<String, u32>,
+    ids_sig: u32,
+    heat: Vec<f32>,
+    heat_hue: Vec<u8>,
+    heat_born: Vec<f64>,
+    heat_until: f64,
+    pub pulse_line_verts: Vec<f32>,
+    pub pulse_pt_verts: Vec<f32>,
 }
 
 struct Global(UnsafeCell<Option<State>>);
@@ -230,10 +304,27 @@ impl State {
     pub fn build(&mut self, types: &[u8], edges: &[u32], ids: &[u8]) -> usize {
         let n = types.len();
         self.n = n;
+        let sig = fnv(ids);
+        if sig != self.ids_sig {
+            self.ids_sig = sig;
+            self.heat.clear();
+            self.heat_hue.clear();
+            self.heat_born.clear();
+            self.heat_until = 0.0;
+        }
+        self.heat.resize(n, 0.0);
+        self.heat_hue.resize(n, 0);
+        self.heat_born.resize(n, 0.0);
         let mut hash: Vec<u32> = Vec::with_capacity(n);
+        self.id_map.clear();
         for part in ids.split(|&c| c == b'\n') {
             if hash.len() == n {
                 break;
+            }
+            if let Ok(id) = core::str::from_utf8(part) {
+                if !id.is_empty() {
+                    self.id_map.entry(id.to_string()).or_insert(hash.len() as u32);
+                }
             }
             hash.push(fnv(part));
         }
@@ -552,7 +643,7 @@ impl State {
         let px_scale = self.h / (2.0 * (FOV * 0.5).tan());
         for i in 0..self.n {
             if let Some((sx, sy, w)) = self.project(self.node_pos(i)) {
-                let r = (self.verts[i * STRIDE + 6] * px_scale / w * 0.5).max(5.0) + 3.0;
+                let r = (self.verts[i * STRIDE + 6] * px_scale / w * 0.5).max(6.0) + 4.0;
                 let d = (sx - x).powi(2) + (sy - y).powi(2);
                 if d < r * r {
                     let score = d + w * 40.0;
@@ -716,12 +807,375 @@ impl State {
         out.truncate(kept * 5);
         self.labels = out;
 
+        self.pulse_line_verts.clear();
+        self.pulse_pt_verts.clear();
+        let now = self.last_t;
+        let has_heat = now < self.heat_until;
+        if !self.edge_pulses.is_empty()
+            || !self.node_flashes.is_empty()
+            || !self.path_anims.is_empty()
+            || has_heat
+        {
+            let n = self.n;
+            self.edge_pulses.retain(|p| (p.u as usize) < n && (p.v as usize) < n && now - p.born < p.dur);
+            self.node_flashes.retain(|f| (f.i as usize) < n && now - f.born < f.dur);
+
+            let mut pl = core::mem::take(&mut self.pulse_line_verts);
+            let mut pp = core::mem::take(&mut self.pulse_pt_verts);
+            for idx in 0..self.edge_pulses.len() {
+                let p = self.edge_pulses[idx];
+                let prog = ((now - p.born) / p.dur).clamp(0.0, 1.0) as f32;
+                let fade = (1.0 - prog).powf(1.35);
+                let col = pulse_rgb(p.hue);
+                let a = self.node_pos(p.u as usize);
+                let b = self.node_pos(p.v as usize);
+                let la = fade * 0.95;
+                pl.extend_from_slice(&[a[0], a[1], a[2], col[0], col[1], col[2], la]);
+                pl.extend_from_slice(&[b[0], b[1], b[2], col[0], col[1], col[2], la]);
+                // Traveling comet head along a -> b
+                let sx = a[0] + (b[0] - a[0]) * prog;
+                let sy = a[1] + (b[1] - a[1]) * prog;
+                let sz = a[2] + (b[2] - a[2]) * prog;
+                let cr = col[0] + (1.0 - col[0]) * 0.55;
+                let cg = col[1] + (1.0 - col[1]) * 0.55;
+                let cb = col[2] + (1.0 - col[2]) * 0.55;
+                let sz_pt = 0.06 + 0.045 * (1.0 - prog * 0.5);
+                pp.extend_from_slice(&[sx, sy, sz, cr, cg, cb, fade, sz_pt]);
+            }
+            for idx in 0..self.node_flashes.len() {
+                let f = self.node_flashes[idx];
+                let prog = ((now - f.born) / f.dur).clamp(0.0, 1.0) as f32;
+                let fade = (1.0 - prog).powf(1.25);
+                let col = pulse_rgb(f.hue);
+                let pos = self.node_pos(f.i as usize);
+                let sz_pt = 0.075 + 0.11 * prog;
+                pp.extend_from_slice(&[pos[0], pos[1], pos[2], col[0], col[1], col[2], fade, sz_pt]);
+            }
+            // Parallel path animations: one independent wave per agent event.
+            let mut anims = core::mem::take(&mut self.path_anims);
+            anims.retain(|a| {
+                now - a.born < a.travel_ms + a.hold_ms + ANIM_FADE_MS
+                    && a.nodes.iter().all(|&i| (i as usize) < n)
+                    && a
+                        .edges
+                        .iter()
+                        .all(|&(u, v)| (u as usize) < n && (v as usize) < n)
+            });
+            for a in &anims {
+                let elapsed = (now - a.born).max(0.0);
+                let end = a.travel_ms + a.hold_ms;
+                let fade = ((end + ANIM_FADE_MS - elapsed) / ANIM_FADE_MS).clamp(0.0, 1.0) as f32;
+                let in_hold = elapsed >= a.travel_ms;
+                let wave = 0.72 + 0.28 * (elapsed / 520.0 * TAU as f64).sin() as f32;
+                let col = pulse_rgb(a.hue);
+                let sequential = a.hop_ms > 0.0;
+                // Before the first pass finishes, the wave runs once; during
+                // the hold it loops so the finished path keeps pulsing.
+                let loop_t = if in_hold && a.travel_ms > 0.0 {
+                    elapsed % a.travel_ms
+                } else {
+                    elapsed.min(a.travel_ms)
+                };
+                for (k, &(u, v)) in a.edges.iter().enumerate() {
+                    let (p, head) = if sequential {
+                        let start = k as f64 * a.hop_ms;
+                        let p = ((loop_t - start) / a.hop_ms).clamp(0.0, 1.0);
+                        (p, loop_t >= start && loop_t < start + a.hop_ms)
+                    } else {
+                        let p = if a.travel_ms > 0.0 {
+                            (loop_t / a.travel_ms).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        (p, a.travel_ms > 0.0)
+                    };
+                    let a_pos = self.node_pos(u as usize);
+                    let b_pos = self.node_pos(v as usize);
+                    let la = if in_hold {
+                        0.40 + 0.42 * wave
+                    } else if sequential {
+                        if loop_t >= (k as f64 + 1.0) * a.hop_ms {
+                            0.82
+                        } else if loop_t >= k as f64 * a.hop_ms {
+                            0.40 + 0.25 * wave
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.40 + 0.42 * wave
+                    } * fade;
+                    if la > 0.01 {
+                        pl.extend_from_slice(&[
+                            a_pos[0], a_pos[1], a_pos[2], col[0], col[1], col[2], la,
+                        ]);
+                        pl.extend_from_slice(&[
+                            b_pos[0], b_pos[1], b_pos[2], col[0], col[1], col[2], la,
+                        ]);
+                    }
+                    if head {
+                        let cp = p as f32;
+                        let sx = a_pos[0] + (b_pos[0] - a_pos[0]) * cp;
+                        let sy = a_pos[1] + (b_pos[1] - a_pos[1]) * cp;
+                        let sz = a_pos[2] + (b_pos[2] - a_pos[2]) * cp;
+                        let cr = col[0] + (1.0 - col[0]) * 0.55;
+                        let cg = col[1] + (1.0 - col[1]) * 0.55;
+                        let cb = col[2] + (1.0 - col[2]) * 0.55;
+                        let sz_pt = 0.06 + 0.045 * (1.0 - cp * 0.5);
+                        pp.extend_from_slice(&[sx, sy, sz, cr, cg, cb, fade, sz_pt]);
+                    }
+                }
+                for (i, &ni) in a.nodes.iter().enumerate() {
+                    let lit = in_hold || !sequential || loop_t + 1e-6 >= i as f64 * a.hop_ms;
+                    if !lit {
+                        continue;
+                    }
+                    let na = if in_hold {
+                        0.45 + 0.40 * wave
+                    } else if sequential {
+                        0.70 + 0.25 * wave
+                    } else {
+                        0.50 + 0.38 * wave
+                    } * fade;
+                    if na <= 0.02 {
+                        continue;
+                    }
+                    let pos = self.node_pos(ni as usize);
+                    let sz = 0.065 + 0.085 * na;
+                    pp.extend_from_slice(&[pos[0], pos[1], pos[2], col[0], col[1], col[2], na, sz]);
+                }
+            }
+            self.path_anims = anims;
+
+            // Long-lived trail: faint glow on nodes touched in the last minutes.
+            let heat_n = self.heat.len().min(n);
+            for i in 0..heat_n {
+                if self.heat[i] <= 0.0 {
+                    continue;
+                }
+                let age = (now - self.heat_born[i]).max(0.0);
+                let life = (1.0 - age / TRAIL_MAX_AGE_MS).clamp(0.0, 1.0) as f32;
+                let a = self.heat[i] * life * 0.5f32.powf(age as f32 / TRAIL_HALFLIFE_MS);
+                if a < TRAIL_MIN {
+                    self.heat[i] = 0.0;
+                    continue;
+                }
+                let col = pulse_rgb(self.heat_hue[i]);
+                let pos = self.node_pos(i);
+                let sz = 0.04 + 0.05 * a;
+                pp.extend_from_slice(&[pos[0], pos[1], pos[2], col[0], col[1], col[2], a * 0.5, sz]);
+            }
+            self.pulse_line_verts = pl;
+            self.pulse_pt_verts = pp;
+        }
+
         let d = self.dirty;
         self.dirty = 0;
         d
     }
 
+    pub fn pulse_edge(&mut self, u: usize, v: usize, hue: u32, dur_ms: f32) {
+        if u >= self.n || v >= self.n || u == v {
+            return;
+        }
+        if self.edge_pulses.len() >= MAX_PULSES {
+            self.edge_pulses.remove(0);
+        }
+        self.edge_pulses.push(EdgePulse {
+            u: u as u32,
+            v: v as u32,
+            born: self.last_t,
+            dur: (dur_ms.max(200.0)) as f64,
+            hue: (hue as usize % PULSE_PAL.len()) as u8,
+        });
+    }
+
+    pub fn pulse_node(&mut self, i: usize, hue: u32, dur_ms: f32) {
+        if i >= self.n {
+            return;
+        }
+        if self.node_flashes.len() >= MAX_FLASHES {
+            self.node_flashes.remove(0);
+        }
+        self.node_flashes.push(NodeFlash {
+            i: i as u32,
+            born: self.last_t,
+            dur: (dur_ms.max(200.0)) as f64,
+            hue: (hue as usize % PULSE_PAL.len()) as u8,
+        });
+    }
+
+    fn lookup(&self, id: &str) -> Option<usize> {
+        self.id_map.get(id).map(|&i| i as usize).filter(|&i| i < self.n)
+    }
+
+    fn mark_heat(&mut self, i: usize, hue: u32) {
+        if i >= self.n || i >= self.heat.len() {
+            return;
+        }
+        self.heat[i] = (self.heat[i] + 0.7).min(1.0);
+        self.heat_hue[i] = (hue as usize % PULSE_PAL.len()) as u8;
+        self.heat_born[i] = self.last_t;
+        self.heat_until = self.heat_until.max(self.last_t + TRAIL_MAX_AGE_MS);
+    }
+
+    /// Fly the camera to the centroid of the given node ids and frame them.
+    /// Returns the number of matched nodes (0 = nothing moved).
+    pub fn focus_nodes(&mut self, nodes: &str) -> usize {
+        let mut c = [0.0f32; 3];
+        let mut count = 0usize;
+        for id in nodes.split('\n').map(str::trim).filter(|s| !s.is_empty()).take(48) {
+            if let Some(i) = self.lookup(id) {
+                let p = self.node_pos(i);
+                for a in 0..3 {
+                    c[a] += p[a];
+                }
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 0;
+        }
+        let inv = 1.0 / count as f32;
+        let center = [c[0] * inv, c[1] * inv, c[2] * inv];
+        let mut radius = 0.2f32;
+        for id in nodes.split('\n').map(str::trim).filter(|s| !s.is_empty()).take(48) {
+            if let Some(i) = self.lookup(id) {
+                let p = self.node_pos(i);
+                let d = ((p[0] - center[0]).powi(2)
+                    + (p[1] - center[1]).powi(2)
+                    + (p[2] - center[2]).powi(2))
+                    .sqrt();
+                if d > radius {
+                    radius = d;
+                }
+            }
+        }
+        self.cam.goal_target = center;
+        self.cam.goal_dist = (radius * 3.0 + 0.6).clamp(0.9, 3.4);
+        self.cam.idle = 0.0;
+        count
+    }
+
+    fn push_anim(&mut self, anim: PathAnim) {
+        if self.path_anims.len() >= MAX_ANIMS {
+            self.path_anims.remove(0);
+        }
+        self.path_anims.push(anim);
+    }
+
+    /// Start a path animation for one agent activity event. Ids are resolved
+    /// against the loaded graph; the animation runs next to all other active
+    /// paths. Falls back to a neighbor burst, a chain of the listed nodes, or
+    /// the hub node when there are no explicit edges. Returns the number of
+    /// lit nodes and edges.
+    pub fn pulse_event(&mut self, nodes: &str, edges: &str, hue: u32) -> usize {
+        if self.n == 0 {
+            return 0;
+        }
+        let hue = (hue as usize % PULSE_PAL.len()) as u8;
+        let mut idxs: Vec<u32> = Vec::new();
+        for id in nodes.split('\n').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(i) = self.lookup(id) {
+                self.mark_heat(i, hue as u32);
+                if !idxs.contains(&(i as u32)) {
+                    idxs.push(i as u32);
+                }
+            }
+        }
+        let mut ev_edges: Vec<(u32, u32)> = Vec::new();
+        let mut it = edges.split('\n').map(str::trim).filter(|s| !s.is_empty());
+        while let (Some(a), Some(b)) = (it.next(), it.next()) {
+            if let (Some(u), Some(v)) = (self.lookup(a), self.lookup(b)) {
+                if u != v && !ev_edges.contains(&(u as u32, v as u32)) {
+                    ev_edges.push((u as u32, v as u32));
+                }
+            }
+        }
+        let born = self.last_t;
+        if !ev_edges.is_empty() {
+            // Sequential path: the wave reaches node i at i * hop, edge k at
+            // (k + 1) * hop; travel = hops * hop, then hold + fade.
+            let hops = ev_edges.len() as f64;
+            let lit = idxs.len() + ev_edges.len();
+            self.push_anim(PathAnim {
+                nodes: idxs,
+                edges: ev_edges,
+                hue,
+                born,
+                hop_ms: ANIM_HOP_MS,
+                travel_ms: hops * ANIM_HOP_MS,
+                hold_ms: ANIM_HOLD_MS,
+            });
+            lit
+        } else if idxs.len() >= 1 {
+            let mut lit = idxs.len();
+            let mut anim = PathAnim {
+                nodes: idxs.clone(),
+                edges: Vec::new(),
+                hue,
+                born,
+                hop_ms: 0.0,
+                travel_ms: ANIM_BURST_MS,
+                hold_ms: ANIM_HOLD_MS,
+            };
+            if idxs.len() == 1 {
+                // Single node: burst to its neighbors, all edges in parallel.
+                let center = idxs[0] as usize;
+                let (a, b) = (self.off[center] as usize, self.off[center + 1] as usize);
+                let mut seen: Vec<u32> = Vec::new();
+                for k in a..b {
+                    let nb = self.adj[k];
+                    if nb == idxs[0] || seen.contains(&nb) {
+                        continue;
+                    }
+                    seen.push(nb);
+                    anim.edges.push((idxs[0], nb));
+                    anim.nodes.push(nb);
+                    self.mark_heat(nb as usize, hue as u32);
+                    if anim.edges.len() >= 8 {
+                        break;
+                    }
+                }
+            } else {
+                // Several nodes without explicit edges: chain them in order.
+                for w in idxs.windows(2) {
+                    anim.edges.push((w[0], w[1]));
+                }
+                anim.hop_ms = ANIM_HOP_MS;
+                anim.travel_ms = anim.edges.len() as f64 * ANIM_HOP_MS;
+            }
+            if anim.edges.is_empty() {
+                anim.travel_ms = 500.0;
+                anim.hold_ms = 1800.0;
+            }
+            lit += anim.edges.len();
+            self.push_anim(anim);
+            lit
+        } else {
+            // No known nodes: flash the hub node so the event still shows.
+            self.mark_heat(0, hue as u32);
+            self.push_anim(PathAnim {
+                nodes: vec![0],
+                edges: Vec::new(),
+                hue,
+                born,
+                hop_ms: 0.0,
+                travel_ms: 500.0,
+                hold_ms: 1800.0,
+            });
+            1
+        }
+    }
+
+    pub fn active_pulses(&self) -> usize {
+        self.path_anims.len()
+    }
+
     pub fn pointer_down(&mut self, x: f32, y: f32, button: u32) {
+        self.px = x;
+        self.py = y;
+        self.inside = true;
+        self.pmoved = true;
         self.drag = if button == 0 { 1 } else { 2 };
         self.lastx = x;
         self.lasty = y;
@@ -763,7 +1217,7 @@ impl State {
     }
 
     pub fn pointer_up(&mut self) -> i32 {
-        let click = self.drag == 1 && self.travel < 5.0;
+        let click = self.drag == 1 && self.travel < 8.0;
         self.drag = 0;
         if click {
             let h = self.pick(self.px, self.py);
@@ -779,7 +1233,6 @@ impl State {
     pub fn pointer_leave(&mut self) {
         self.inside = false;
         self.hover = -1;
-        self.drag = 0;
     }
 
     pub fn wheel(&mut self, dy: f32) {
@@ -963,6 +1416,76 @@ pub extern "C" fn mh_wheel(dy: f32) {
     st().wheel(dy)
 }
 
+#[no_mangle]
+pub extern "C" fn mh_pulse_edge(u: usize, v: usize, hue: u32, dur_ms: f32) {
+    st().pulse_edge(u, v, hue, dur_ms)
+}
+
+#[no_mangle]
+pub extern "C" fn mh_pulse_node(i: usize, hue: u32, dur_ms: f32) {
+    st().pulse_node(i, hue, dur_ms)
+}
+
+#[no_mangle]
+pub extern "C" fn mh_pulse_event(
+    nodes: *const u8,
+    nodes_len: usize,
+    edges: *const u8,
+    edges_len: usize,
+    hue: u32,
+) -> usize {
+    let n = if nodes.is_null() || nodes_len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(nodes, nodes_len) }
+    };
+    let e = if edges.is_null() || edges_len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(edges, edges_len) }
+    };
+    st().pulse_event(
+        core::str::from_utf8(n).unwrap_or(""),
+        core::str::from_utf8(e).unwrap_or(""),
+        hue,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn mh_active_pulses() -> usize {
+    st().active_pulses()
+}
+
+#[no_mangle]
+pub extern "C" fn mh_focus_nodes(nodes: *const u8, nodes_len: usize) -> usize {
+    let bytes = if nodes.is_null() || nodes_len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(nodes, nodes_len) }
+    };
+    st().focus_nodes(core::str::from_utf8(bytes).unwrap_or(""))
+}
+
+#[no_mangle]
+pub extern "C" fn mh_pulse_line_verts() -> *const f32 {
+    st().pulse_line_verts.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn mh_pulse_line_count() -> usize {
+    st().pulse_line_verts.len() / 7
+}
+
+#[no_mangle]
+pub extern "C" fn mh_pulse_pt_verts() -> *const f32 {
+    st().pulse_pt_verts.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn mh_pulse_pt_count() -> usize {
+    st().pulse_pt_verts.len() / 8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,5 +1577,69 @@ mod tests {
         assert_eq!(s.n, 0);
         s.frame(1.0, 100.0, 100.0, 1.0);
         assert_eq!(s.pick(50.0, 50.0), -1);
+    }
+
+    #[test]
+    fn pulses_emit_and_expire_cleanly() {
+        let (t, e, i) = sample(20);
+        let mut s = State::new();
+        s.build(&t, &e, &i);
+        s.frame(1000.0, 800.0, 600.0, 1.0);
+        s.pulse_edge(0, 1, 0, 1500.0);
+        s.pulse_node(0, 1, 1500.0);
+        s.frame(1500.0, 800.0, 600.0, 1.0);
+        assert_eq!(s.pulse_line_verts.len(), 2 * 7);
+        assert_eq!(s.pulse_pt_verts.len(), 2 * 8);
+        assert!(s.pulse_line_verts.iter().all(|v| v.is_finite()));
+        assert!(s.pulse_pt_verts.iter().all(|v| v.is_finite()));
+        s.frame(3000.0, 800.0, 600.0, 1.0);
+        assert!(s.pulse_line_verts.is_empty());
+        assert!(s.pulse_pt_verts.is_empty());
+    }
+
+    #[test]
+    fn pulse_event_animates_paths_in_parallel() {
+        let (t, e, i) = sample(6);
+        let mut s = State::new();
+        s.build(&t, &e, &i);
+        s.frame(1000.0, 800.0, 600.0, 1.0);
+        // Two agents start paths at the same time: both animate together.
+        let n1 = s.pulse_event("node:0\nnode:1\nnode:2", "node:0\nnode:1\nnode:1\nnode:2", 3);
+        let n2 = s.pulse_event("node:3\nnode:4", "node:3\nnode:4", 5);
+        assert_eq!(n1, 5);
+        assert_eq!(n2, 3);
+        assert_eq!(s.active_pulses(), 2);
+        s.frame(1500.0, 800.0, 600.0, 1.0);
+        assert!(s.pulse_line_verts.len() >= 2 * 7);
+        assert!(!s.pulse_pt_verts.is_empty());
+        assert!(s.pulse_line_verts.iter().all(|v| v.is_finite()));
+        // After the waves complete (path 1: 2 hops = 840 ms) both paths are
+        // still pulsing during the hold, then fade and drop.
+        s.frame(2600.0, 800.0, 600.0, 1.0);
+        assert_eq!(s.active_pulses(), 2);
+        assert_eq!(s.pulse_line_verts.len(), 3 * 2 * 7);
+        // single node without edges: parallel neighbor burst
+        let n = s.pulse_event("node:0", "", 1);
+        assert!(n >= 2);
+        // unknown ids: hub fallback flash
+        assert_eq!(s.pulse_event("missing", "", 2), 1);
+        assert_eq!(s.active_pulses(), 4);
+        // Everything ends; the long trail stays.
+        s.frame(7000.0, 800.0, 600.0, 1.0);
+        assert!(s.active_pulses() == 0);
+        assert!(s.pulse_line_verts.is_empty());
+        assert!(!s.pulse_pt_verts.is_empty());
+    }
+
+    #[test]
+    fn focus_nodes_frames_centroid() {
+        let (t, e, i) = sample(6);
+        let mut s = State::new();
+        s.build(&t, &e, &i);
+        s.frame(1000.0, 800.0, 600.0, 1.0);
+        assert_eq!(s.focus_nodes("node:0\nnode:1"), 2);
+        assert!(s.cam.goal_target != [0.0; 3]);
+        assert!(s.cam.goal_dist >= 0.9 && s.cam.goal_dist <= 3.4);
+        assert_eq!(s.focus_nodes("missing"), 0);
     }
 }

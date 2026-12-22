@@ -33,7 +33,11 @@
     mode: 0,
     hover: -1,
     sel: -1,
+    full: null,
+    projectId: '',
+    projectAllowed: null,
   };
+  let feedBox = null;
   try { state.graph = localStorage.getItem('memhub.graph') || ''; } catch {}
 
   const wasmBytes = await (await fetch('/memhub_ui.wasm')).arrayBuffer();
@@ -130,6 +134,49 @@ uniform vec4 u_c;
 out vec4 o;
 void main() { o = u_c; }`;
 
+  const VS_PL = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 a_p;
+layout(location=1) in vec4 a_c;
+uniform mat4 u_vp;
+out vec4 v_c;
+void main() {
+  gl_Position = u_vp * vec4(a_p, 1.0);
+  v_c = a_c;
+}`;
+
+  const FS_PL = `#version 300 es
+precision mediump float;
+in vec4 v_c;
+out vec4 o;
+void main() { o = vec4(v_c.rgb * v_c.a, v_c.a); }`;
+
+  const VS_PP = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 a_p;
+layout(location=1) in vec4 a_c;
+layout(location=2) in float a_sz;
+uniform mat4 u_vp;
+uniform float u_px;
+out vec4 v_c;
+void main() {
+  gl_Position = u_vp * vec4(a_p, 1.0);
+  gl_PointSize = clamp(a_sz * u_px / max(gl_Position.w, 0.05), 3.0, 96.0);
+  v_c = a_c;
+}`;
+
+  const FS_PP = `#version 300 es
+precision mediump float;
+in vec4 v_c;
+out vec4 o;
+void main() {
+  vec2 d = gl_PointCoord * 2.0 - 1.0;
+  float r = dot(d, d);
+  if (r > 1.0) discard;
+  float f = exp(-r * 5.0) + (1.0 - r) * 0.35;
+  o = vec4(v_c.rgb * v_c.a * f, v_c.a * f);
+}`;
+
   function program(vs, fs) {
     const p = gl.createProgram();
     for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
@@ -152,12 +199,16 @@ void main() { o = u_c; }`;
 
   const P = program(VS_POINTS, FS_POINTS);
   const L = program(VS_LINES, FS_LINES);
+  const PL = program(VS_PL, FS_PL);
+  const PP = program(VS_PP, FS_PP);
   gl.useProgram(P.p);
   gl.uniform3fv(P.u.u_pal, new Float32Array(PALETTE));
 
   const vbo = gl.createBuffer();
   const ebo = gl.createBuffer();
   const sbo = gl.createBuffer();
+  const plbo = gl.createBuffer();
+  const ppbo = gl.createBuffer();
   function vao(elements) {
     const v = gl.createVertexArray();
     gl.bindVertexArray(v);
@@ -175,6 +226,26 @@ void main() { o = u_c; }`;
   }
   const vaoMain = vao(ebo);
   const vaoSel = vao(sbo);
+
+  const vaoPL = gl.createVertexArray();
+  gl.bindVertexArray(vaoPL);
+  gl.bindBuffer(gl.ARRAY_BUFFER, plbo);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 28, 12);
+  gl.bindVertexArray(null);
+
+  const vaoPP = gl.createVertexArray();
+  gl.bindVertexArray(vaoPP);
+  gl.bindBuffer(gl.ARRAY_BUFFER, ppbo);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 12);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 32, 28);
+  gl.bindVertexArray(null);
   gl.disable(gl.DEPTH_TEST);
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE);
@@ -182,6 +253,7 @@ void main() { o = u_c; }`;
 
   const timer = gl.getExtension('EXT_disjoint_timer_query_webgl2');
   let query = null;
+  let lastQueryAt = 0;
   let gpuMs = null;
 
   let points = 0;
@@ -215,7 +287,58 @@ void main() { o = u_c; }`;
     return path + (path.includes('?') ? '&' : '?') + 'graph=' + encodeURIComponent(state.graph);
   }
 
-  function ingest(data) {
+  function projectMembers(pid) {
+    const edges = (state.full && state.full.edges) || [];
+    const STRUCTURAL = new Set(['contains', 'defines', 'used-in']);
+    const adj = new Map();
+    for (const e of edges) {
+      if (!STRUCTURAL.has(e.type)) continue;
+      if (!adj.has(e.source)) adj.set(e.source, []);
+      if (!adj.has(e.target)) adj.set(e.target, []);
+      adj.get(e.source).push(e.target);
+      adj.get(e.target).push(e.source);
+    }
+    const seen = new Set([pid]);
+    const queue = [pid];
+    for (let i = 0; i < queue.length; i++) {
+      for (const nb of adj.get(queue[i]) || []) {
+        if (!seen.has(nb)) { seen.add(nb); queue.push(nb); }
+      }
+    }
+    return seen;
+  }
+
+  function ingest(full) {
+    state.full = full;
+    if (state.projectId) {
+      if ((full.nodes || []).some((n) => n.id === state.projectId)) state.projectAllowed = projectMembers(state.projectId);
+      else { state.projectId = ''; state.projectAllowed = null; }
+    }
+    loadData();
+  }
+
+  function setProject(id) {
+    state.projectId = id || '';
+    state.projectAllowed = state.projectId && state.full ? projectMembers(state.projectId) : null;
+    if (feedBox) feedBox.setProject(state.projectId);
+    if (state.full) loadData();
+  }
+
+  // Load state.full into the wasm graph. A selected project loads only its
+  // galaxy, so layout, pulses and path replay never touch the full graph.
+  function loadData() {
+    const full = state.full;
+    if (!full) return;
+    let data = full;
+    if (state.projectId && state.projectAllowed) {
+      const ok = state.projectAllowed;
+      data = {
+        nodes: (full.nodes || []).filter((n) => ok.has(n.id)),
+        edges: (full.edges || []).filter((e) => ok.has(e.source) && ok.has(e.target)),
+        notes: (full.notes || []).filter((n) => ok.has(n.parent)),
+        rev: full.rev,
+      };
+    }
     const nodes = data.nodes || [];
     const edges = data.edges || [];
     const n = nodes.length;
@@ -276,6 +399,7 @@ void main() { o = u_c; }`;
     X.mh_select(state.sel);
     if (state.sel < 0) $('detail').classList.add('hidden');
     renderHud();
+    if (feedBox) { feedBox.refreshProjects(); feedBox.setProject(state.projectId); }
   }
 
   function neighbors(i) {
@@ -463,7 +587,8 @@ void main() { o = u_c; }`;
     const vp = u.subarray(0, 16);
     const morph = u[17];
 
-    if (timer && !query) {
+    if (timer && !query && t - lastQueryAt > 250) {
+      lastQueryAt = t;
       query = gl.createQuery();
       gl.beginQuery(timer.TIME_ELAPSED_EXT, query);
     }
@@ -498,6 +623,26 @@ void main() { o = u_c; }`;
     gl.uniform1f(P.u.u_na, u[23]);
     gl.bindVertexArray(vaoMain);
     gl.drawArrays(gl.POINTS, 0, points);
+
+    const plCount = X.mh_pulse_line_count ? X.mh_pulse_line_count() : 0;
+    if (plCount > 0) {
+      gl.useProgram(PL.p);
+      gl.uniformMatrix4fv(PL.u.u_vp, false, vp);
+      gl.bindVertexArray(vaoPL);
+      gl.bindBuffer(gl.ARRAY_BUFFER, plbo);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mem(), X.mh_pulse_line_verts(), plCount * 7), gl.DYNAMIC_DRAW);
+      gl.drawArrays(gl.LINES, 0, plCount);
+    }
+    const ppCount = X.mh_pulse_pt_count ? X.mh_pulse_pt_count() : 0;
+    if (ppCount > 0) {
+      gl.useProgram(PP.p);
+      gl.uniformMatrix4fv(PP.u.u_vp, false, vp);
+      gl.uniform1f(PP.u.u_px, u[18]);
+      gl.bindVertexArray(vaoPP);
+      gl.bindBuffer(gl.ARRAY_BUFFER, ppbo);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mem(), X.mh_pulse_pt_verts(), ppCount * 8), gl.DYNAMIC_DRAW);
+      gl.drawArrays(gl.POINTS, 0, ppCount);
+    }
     gl.bindVertexArray(null);
 
     if (query) {
@@ -536,19 +681,38 @@ void main() { o = u_c; }`;
     requestAnimationFrame(frame);
   }
 
+  let canvasRect = canvas.getBoundingClientRect();
+  let activePointer = null;
+  function ptrPos(e) {
+    return [e.clientX - canvasRect.left, e.clientY - canvasRect.top];
+  }
   canvas.addEventListener('pointerdown', (e) => {
-    canvas.setPointerCapture(e.pointerId);
+    canvasRect = canvas.getBoundingClientRect();
+    activePointer = e.pointerId;
+    try { canvas.setPointerCapture(e.pointerId); } catch {}
     canvas.classList.add('drag');
-    X.mh_down(e.offsetX, e.offsetY, e.button === 0 && !e.shiftKey ? 0 : 1);
+    const [x, y] = ptrPos(e);
+    X.mh_down(x, y, e.button === 0 && !e.shiftKey ? 0 : 1);
   });
-  canvas.addEventListener('pointermove', (e) => X.mh_move(e.offsetX, e.offsetY));
-  canvas.addEventListener('pointerup', () => {
+  function onPointerMove(e) {
+    const [x, y] = ptrPos(e);
+    X.mh_move(x, y);
+  }
+  function onPointerUp(e) {
+    if (activePointer === null && e.target !== canvas) return;
+    if (activePointer !== null) {
+      try { canvas.releasePointerCapture(activePointer); } catch {}
+      activePointer = null;
+    }
     canvas.classList.remove('drag');
     const r = X.mh_up();
     if (r >= 0) openDetail(r);
     else if (r === -1) closeDetail();
-  });
-  canvas.addEventListener('pointerleave', () => X.mh_leave());
+  }
+  canvas.addEventListener('pointermove', onPointerMove);
+  window.addEventListener('pointerup', onPointerUp);
+  window.addEventListener('pointercancel', onPointerUp);
+  canvas.addEventListener('pointerleave', () => { if (activePointer === null) X.mh_leave(); });
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -692,13 +856,162 @@ void main() { o = u_c; }`;
     }
   }
 
+  function fmtTok(n) {
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
+    return String(n | 0);
+  }
+
+  // Rust (wasm) resolves the event's node ids, queues the pulses and picks
+  // the neighbor/hub fallback, so every event lights up without a click.
+  function fireEventPulses(ev, hue) {
+    if (!ev || !X.mh_pulse_event || !state.nodes.length) return;
+    const h = hue == null ? MemHubFeed.hueOf(ev) : hue;
+    const edgeIds = [];
+    for (const pair of ev.edges || []) {
+      if (Array.isArray(pair) && pair.length >= 2) edgeIds.push(pair[0], pair[1]);
+    }
+    const nb = enc.encode((ev.nodes || []).join('\n'));
+    const eb = enc.encode(edgeIds.join('\n'));
+    const pn = X.mh_alloc(Math.max(1, nb.length));
+    const pe = X.mh_alloc(Math.max(1, eb.length));
+    new Uint8Array(mem(), pn, nb.length).set(nb);
+    new Uint8Array(mem(), pe, eb.length).set(eb);
+    X.mh_pulse_event(pn, nb.length, pe, eb.length, h);
+    X.mh_free(pn, Math.max(1, nb.length));
+    X.mh_free(pe, Math.max(1, eb.length));
+  }
+
+  function previewPath(api) {
+    if (state.nodes.length < 2) return;
+    const start = state.sel >= 0 ? state.sel : Math.floor(Math.random() * Math.min(state.nodes.length, 200));
+    const path = [start];
+    const visited = new Set([start]);
+    let cur = start;
+    for (let step = 0; step < 5; step++) {
+      const nbs = neighbors(cur);
+      if (!nbs.length) break;
+      const next = [...nbs].find((j) => !visited.has(j)) ?? nbs[0];
+      if (visited.has(next)) break;
+      visited.add(next);
+      path.push(next);
+      cur = next;
+    }
+    const edges = [];
+    for (let k = 0; k + 1 < path.length; k++) edges.push([state.nodes[path[k]].id, state.nodes[path[k + 1]].id]);
+    const ev = {
+      ts: new Date().toISOString(),
+      agent: 'preview',
+      tool: 'memhub_path',
+      summary: `${state.labels[path[0]]} → ${state.labels[path[path.length - 1]]}`,
+      nodes: path.map((i) => state.nodes[i].id),
+      edges,
+      ok: true,
+    };
+    api.push(ev);
+    api.fire(ev);
+  }
+
+  // Click a feed row: fly the camera to the whole path and open its first node.
+  function pickEvent(ev) {
+    const ids = (ev.nodes || []).filter((id) => state.index.has(id));
+    if (!ids.length) return;
+    if (X.mh_focus_nodes) {
+      const nb = enc.encode(ids.join('\n'));
+      const pn = X.mh_alloc(Math.max(1, nb.length));
+      new Uint8Array(mem(), pn, nb.length).set(nb);
+      X.mh_focus_nodes(pn, nb.length);
+      X.mh_free(pn, Math.max(1, nb.length));
+    }
+    const first = state.index.get(ids[0]);
+    X.mh_select(first);
+    state.sel = first;
+    openDetail(first);
+  }
+
+  feedBox = MemHubFeed.create({
+    interval: 700,
+    getProjects: () => ((state.full && state.full.nodes) || [])
+      .filter((n) => n.type === 'project')
+      .map((n) => ({ id: n.id, label: n.label || n.id }))
+      .sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0)),
+    onProject: (id) => setProject(id),
+    onEditProject: (id) => {
+      const idx = state.index.get(id);
+      if (idx !== undefined) choose(idx);
+    },
+    inProject: (id) => state.index.has(id),
+    onPulse: (ev, hue) => fireEventPulses(ev, hue),
+    onPick: pickEvent,
+    onPreview: previewPath,
+    onSavings: () => pollTokens(),
+  });
+
+  let tokInFlight = false;
+  let tokShown = -1;
+  let tokCalls = -1;
+  let tokAnim = 0;
+  function paintTokens(saved, calls) {
+    const pill = $('tok-pill');
+    if (!pill) return;
+    pill.textContent = `${fmtTok(saved)} tok saved`;
+    pill.title = `Global savings: ${saved.toLocaleString()} tokens across ${calls.toLocaleString()} calls (click for Classic dashboard)`;
+  }
+  async function pollTokens() {
+    if (tokInFlight || document.hidden) return;
+    tokInFlight = true;
+    try {
+      const r = await fetch('/api/tokens');
+      if (!r.ok) return;
+      const t = await r.json();
+      const saved = Number(t && t.all && t.all.saved) || 0;
+      const calls = Number(t && t.all && t.all.calls) || 0;
+      const from = tokShown;
+      const changed = saved !== tokShown || calls !== tokCalls;
+      tokShown = saved;
+      tokCalls = calls;
+      if (!changed) return;
+      if (from < 0 || saved <= from) {
+        paintTokens(saved, calls);
+        return;
+      }
+      const pill = $('tok-pill');
+      if (pill) {
+        pill.classList.remove('bump');
+        void pill.offsetWidth;
+        pill.classList.add('bump');
+      }
+      cancelAnimationFrame(tokAnim);
+      let finished = false;
+      const t0 = performance.now();
+      const step = (now) => {
+        const k = Math.min(1, (now - t0) / 450);
+        paintTokens(Math.round(from + (saved - from) * (1 - Math.pow(1 - k, 3))), calls);
+        if (k < 1) tokAnim = requestAnimationFrame(step);
+        else finished = true;
+      };
+      tokAnim = requestAnimationFrame(step);
+      setTimeout(() => { if (!finished) { cancelAnimationFrame(tokAnim); paintTokens(saved, calls); } }, 600);
+    } catch {} finally {
+      tokInFlight = false;
+    }
+  }
+
   setInterval(() => {
     $('clock').textContent = new Date().toLocaleTimeString([], { hour12: false });
   }, 1000);
   setInterval(() => poll(false), 4000);
+  setInterval(pollTokens, 2000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    poll(true);
+    pollTokens();
+  });
 
+  pollTokens();
   await loadGraphs();
   await poll(true);
-  setMode(0);
+  await pollTokens();
+  setMode(1);
   requestAnimationFrame(frame);
 })();

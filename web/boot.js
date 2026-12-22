@@ -29,6 +29,7 @@
       await loadScript('/vendor/3d-force-graph.min.js');
       await loadScript('/graph3d.js');
       await loadScript('/graph2d.js');
+      await loadScript('/feed.js');
       await loadScript('/app.js');
     } catch (err) {
       console.error('[memhub] failed to boot graph UI', err);

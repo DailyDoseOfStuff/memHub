@@ -1,6 +1,8 @@
 pub mod analyze;
+pub mod auth;
 pub mod compact;
 pub mod embed;
+pub mod events;
 pub mod exec;
 pub mod export;
 pub mod graph;

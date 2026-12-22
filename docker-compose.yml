@@ -18,7 +18,7 @@ services:
     container_name: memhub-server
     init: true
     ports:
-      - "127.0.0.1:4777:4777"  # loopback on the host: never port-forward (no auth)
+      - "127.0.0.1:4777:4777"  # loopback on the host: never expose the API beyond loopback
     volumes:
       - ./server/data:/data
     environment:

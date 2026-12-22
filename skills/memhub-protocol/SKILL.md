@@ -70,8 +70,8 @@ a markdown wiki or an Obsidian vault.
 
 Prefer running noisy commands through memHub's Rust compaction layer so errors/diagnostics survive without bloating context:
 
-- MCP: `memhub_exec { command: "cargo test", max_tokens: 1500, session: "<session>" }` (raw log persisted on failure/truncation)
-- MCP: `memhub_compact { text: "<raw output>", command: "git diff" }`
+- MCP: `memhub_exec { command: "cargo test", max_tokens: 1500, session: "<session>" }` returns only `$ command` + compacted output (exit code and raw log line when relevant; raw log persisted on failure/truncation)
+- MCP: `memhub_compact { text: "<raw output>", command: "git diff" }` returns only the compacted output
 - MCP: `memhub_tokens {}` (global savings across recall + terminal)
 - CLI: `memhub run -- cargo test`, `git diff | memhub compact --command "git diff"`, `memhub tokens`
 

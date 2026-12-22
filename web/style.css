@@ -173,6 +173,12 @@ input, textarea, select { font: inherit; color: inherit; }
   content: ' (' attr(data-sessions) ')';
   color: var(--muted);
 }
+.token-bar.bump { animation: token-bump 0.55s ease; }
+@keyframes token-bump {
+  0% { box-shadow: 0 0 0 rgba(139, 92, 246, 0); }
+  35% { border-color: rgba(139, 92, 246, 0.85); box-shadow: 0 0 14px rgba(139, 92, 246, 0.45); }
+  100% { box-shadow: 0 0 0 rgba(139, 92, 246, 0); }
+}
 
 /* ---------- buttons ---------- */
 .btn {
@@ -782,6 +788,18 @@ table.data sub-sess, .agent-group table.data { margin-top: 4px; }
   padding: 2px 9px;
   letter-spacing: 0.02em;
 }
+/* ---------- live agent feed placement (rows shared in feed.css) ---------- */
+#activity {
+  position: absolute;
+  top: 62px;
+  right: 14px;
+  width: min(330px, calc(100vw - 28px));
+  max-height: 380px;
+  border-radius: 12px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  z-index: 28;
+}
+
 /* Black galaxy scrollbars */
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: #020308; }

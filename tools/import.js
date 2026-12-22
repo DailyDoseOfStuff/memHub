@@ -15,6 +15,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const auth = require('../server/src/auth');
 
 const ROOT = process.argv[2] || process.cwd();
 const args = process.argv.slice(3);
@@ -35,7 +36,7 @@ const PKG_NAMES = new Set(['package.json', 'pyproject.toml', 'requirements.txt',
 async function api(method, p, body) {
   const res = await fetch(BASE + p, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : {},
+    headers: auth.headers(body ? { 'Content-Type': 'application/json' } : {}),
     body: body ? JSON.stringify(body) : undefined,
   });
   const ok = res.ok;

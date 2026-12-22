@@ -1,8 +1,25 @@
 # Changelog
 
-## Unreleased
+## 2.2.0
 
 ### Added
+
+- 2.2.0: installs update themselves. When an agent starts memHub over MCP,
+  every memHub git checkout it can find (the running install, `~/.gemini`
+  extension/plugin clones, Antigravity plugin clones, and Claude Code
+  marketplace clones) fast-forwards to the default branch at most once an hour
+  and rebuilds the Rust engine if `rust/` changed. Checkouts with local changes,
+  on another branch, or that cannot fast-forward are left alone. Every provider
+  wired by `install.ps1`/`memhub setup` launches that checkout, so one update
+  covers Claude Desktop, Codex, Cursor, opencode, Gemini CLI, Antigravity,
+  VS Code, Copilot CLI, and Freebuff Desktop. `memhub update` runs the check
+  now; `MEMHUB_NO_UPDATE=1` turns it off.
+- `memhub setup` turns on Claude Code auto-update for the memHub marketplace.
+- Local HTTP API hardening: `/api/*` now requires a per-install token
+  (`<data>/auth-token`, `X-MemHub-Token` or `Authorization: Bearer`), rejects
+  non-loopback `Host` and cross-origin requests, drops wildcard CORS, and
+  requires JSON content type on writes. `POST /api/exec` is opt-in
+  (`MEMHUB_ALLOW_EXEC=1`).
 
 - Neural view at `/`: a Rust graph renderer compiled to WebAssembly
   (`rust/ui`), drawn with WebGL2 as a wireframe brain or a spiral galaxy, with a
@@ -10,6 +27,17 @@
   updates. `npm run build:ui`, `npm run test:ui`, `npm run bench:ui`.
 - `bench/ui-seed.mjs` and `bench/ui.mjs`: synthetic large graphs and a timing
   run for the renderer.
+- Terminal layer: `memhub run -- <cmd>` and MCP `memhub_exec` return only the
+  input command plus compacted output, and MCP `memhub_compact` returns only
+  the compacted text. The Rust compactor strips ANSI, progress bars, compiler
+  and log noise while keeping errors and diagnostics; raw logs persist on
+  failure, and saved tokens land in the global ledger. HTTP `POST /api/compact`
+  and opt-in `POST /api/exec` mirror it.
+- Live agent activity feed on `/` and `/classic.html`: per-session colours,
+  project filter, failures in red, per-session call/token totals, and
+  expandable terminal rows with the compacted output. The Rust server pushes
+  events over `GET /api/events/wait` (long-poll); the feed falls back to
+  polling.
 
 ### Changed
 

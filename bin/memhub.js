@@ -5,7 +5,7 @@
 //   memhub mcp              run the MCP stdio server (what agents point at)
 //   memhub setup            wire memHub MCP into Claude Desktop, Claude Code,
 //                           Cursor, opencode, Codex, Gemini, Antigravity,
-//                           VS Code and Copilot CLI
+//                           VS Code, Copilot CLI and Freebuff Desktop
 //   memhub setup --only claude-desktop,cursor
 //   memhub backup           full JSON backup into the data dir
 //   memhub import <dir>     universal folder-tree importer
@@ -115,6 +115,7 @@ const TOOLS = {
     const file = path.join(os.homedir(), '.claude.json');
     const ok = mergeMcpEntry(file, 'memhub', { type: 'stdio', ...mcpEntry('claude-code') });
     console.log(`=> Claude Code: ${file}${ok ? '' : ' (skipped)'}`);
+    if (require(path.join(ROOT, 'tools', 'update.js')).enableClaudeAutoUpdate()) console.log('   plugin marketplace auto-update enabled');
     return ok;
   },
   cursor() {
@@ -173,6 +174,12 @@ const TOOLS = {
     const file = path.join(os.homedir(), '.copilot', 'config.json');
     const ok = mergeMcpEntry(file, 'memhub', mcpEntry('copilot-cli'));
     console.log(`=> Copilot CLI: ${file}${ok ? '' : ' (skipped)'}`);
+    return ok;
+  },
+  freebuff() {
+    const file = path.join(os.homedir(), '.agents', 'mcp.json');
+    const ok = mergeMcpEntry(file, 'memhub', mcpEntry('freebuff'));
+    console.log(`=> Freebuff Desktop: ${file}${ok ? '' : ' (skipped)'} (enable under Settings > Connectors)`);
     return ok;
   },
 };
@@ -274,6 +281,9 @@ switch (cmd || 'serve') {
   case 'mcp':
     if (delegateRust('mcp', rest)) break;
     require(MCP);
+    break;
+  case 'update':
+    require(path.join(ROOT, 'tools', 'update.js')).main(['--force']);
     break;
   case 'run':
   case 'exec':
@@ -391,7 +401,8 @@ switch (cmd || 'serve') {
       '  memhub graphs           list isolated per-project graphs',
       '  memhub recompute-layout force a deterministic layout rebuild',
       '  memhub setup            wire MCP into Claude Desktop/Code, Cursor,',
-      '                          opencode, Codex, Gemini, Antigravity, VS Code, Copilot',
+      '                          opencode, Codex, Gemini, Antigravity, VS Code, Copilot,',
+      '                          Freebuff Desktop',
       '  memhub backup           full JSON backup into the data dir',
       '  memhub import <dir>     folder-tree importer',
       '  memhub codegraph <dir>  symbol-level code importer',

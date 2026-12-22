@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>memHub</title>
+  <link rel="stylesheet" href="/feed.css" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -95,6 +96,16 @@
         <span id="live-status" class="hud-meta" title="Live graph sync status"></span>
         <span id="lod-badge" class="hud-lod" title="Semantic zoom detail: Big Picture, Files &amp; Ideas, Files &amp; Functions, All Details">Big Picture</span>
       </div>
+      <aside id="activity" aria-label="Agent Activity Feed">
+        <div class="act-head">
+          <span class="act-title"><i id="act-dot"></i>AGENT FEED <em id="act-count">0</em></span>
+          <div class="act-btns">
+            <button id="act-test" title="Replay a real graph path pulse">Pulse</button>
+            <button id="act-toggle" title="Collapse/expand feed">&minus;</button>
+          </div>
+        </div>
+        <ol id="feed"><li class="feed-empty">Waiting for agent MCP / CLI activity…</li></ol>
+      </aside>
     </div>
 
     <!-- LEFT Sidebar: Selected Node Description, Provenance, Neighbors & Notes -->

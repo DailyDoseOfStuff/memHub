@@ -1,6 +1,6 @@
 [package]
 name = "memhub"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Fast, multi-graph memory hub for AI coding agents"
 license = "LicenseRef-MITNC-1.0"
@@ -24,6 +24,7 @@ ciborium = "0.2"
 fs2 = "0.4"
 percent-encoding = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.2"
 
 [profile.release]
 opt-level = 3

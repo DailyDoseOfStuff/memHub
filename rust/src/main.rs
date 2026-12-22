@@ -2,12 +2,41 @@ use memhub::compact::{self, CompactOptions};
 use memhub::exec::{self, ExecRequest};
 use memhub::manager::Manager;
 use memhub::model::now_ms;
-use memhub::{analyze, embed, export, graph, http, layout_service, mcp, paths, tokens};
+use memhub::{analyze, embed, events, export, graph, http, layout_service, mcp, paths, tokens};
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+
+fn spawn_updater() {
+    if std::env::var_os("MEMHUB_NO_UPDATE").is_some() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(script) = exe.ancestors().map(|dir| dir.join("tools").join("update.js")).find(|file| file.is_file()) else {
+        return;
+    };
+    let mut command = std::process::Command::new("node");
+    command.arg(script).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0200);
+        keep_std_handles_private();
+    }
+    let _ = command.spawn();
+}
+
+#[cfg(windows)]
+fn keep_std_handles_private() {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    extern "system" {
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+    for handle in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+        unsafe { SetHandleInformation(handle, 1, 0) };
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -99,6 +128,7 @@ fn main() {
                 "serve" => run_server(bind, port, data),
                 "mcp" => {
                     let mgr = open_mgr(data, true);
+                    spawn_updater();
                     mgr.start_saver();
                     if let Err(e) = mcp::run(mgr) {
                         eprintln!("[memhub] mcp: {}", e);
@@ -263,13 +293,13 @@ fn run_exec(rest: &[String]) {
     let resp = match exec::exec_command(
         &data_dir,
         &ExecRequest {
-            command,
+            command: command.clone(),
             cwd,
             shell,
             max_tokens,
-            session,
-            agent,
-            graph: graph_key,
+            session: session.clone(),
+            agent: agent.clone(),
+            graph: graph_key.clone(),
             save_raw,
         },
     ) {
@@ -279,13 +309,26 @@ fn run_exec(rest: &[String]) {
             std::process::exit(1);
         }
     };
+    let _ = events::emit(
+        &data_dir,
+        events::ActivityEvent {
+            agent: agent.unwrap_or_else(|| "cli".to_string()),
+            session: session.unwrap_or_else(|| "cli".to_string()),
+            graph: graph_key.unwrap_or_else(|| "default".to_string()),
+            tool: "cli.run".to_string(),
+            summary: command,
+            output: resp.output.clone(),
+            tokens_saved: resp.stats.saved_tokens,
+            duration_ms: resp.duration_ms,
+            ok: resp.exit_code == 0,
+            ..Default::default()
+        },
+    );
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
     } else {
-        if !resp.output.is_empty() {
-            println!("{}", resp.output);
-        }
+        println!("{}", resp.transcript());
         if verbose {
             eprintln!(
                 "[memhub] {} | exit={} | {}ms | {}->{} tok (saved {} / {}%)",
@@ -345,7 +388,7 @@ fn run_compact(rest: &[String]) {
     let res = compact::compact(
         &raw,
         &CompactOptions {
-            command,
+            command: command.clone(),
             exit_code,
             max_tokens,
             raw_log_path: None,
@@ -361,6 +404,20 @@ fn run_compact(rest: &[String]) {
         res.stats.raw_tokens,
         res.stats.used_tokens,
         res.stats.saved_tokens,
+    );
+    let _ = events::emit(
+        &data_dir,
+        events::ActivityEvent {
+            agent: agent.unwrap_or_else(|| "cli".to_string()),
+            session: session.unwrap_or_else(|| "cli".to_string()),
+            graph: graph_key.unwrap_or_else(|| "default".to_string()),
+            tool: "cli.compact".to_string(),
+            summary: command.unwrap_or_else(|| "stdin".to_string()),
+            output: res.output.clone(),
+            tokens_saved: res.stats.saved_tokens,
+            ok: exit_code.unwrap_or(0) == 0,
+            ..Default::default()
+        },
     );
     if as_json {
         println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());

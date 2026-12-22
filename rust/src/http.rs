@@ -1,8 +1,10 @@
 // HTTP surface. Same contract as v1 plus `?graph=<key>` scoping and
 // `GET /api/graphs`. Uses a small worker pool and per-revision response caches.
 use crate::analyze;
+use crate::auth;
 use crate::compact::{self, CompactOptions};
 use crate::embed;
+use crate::events::{self, ActivityEvent};
 use crate::exec::{self, ExecRequest};
 use crate::export;
 use crate::graph;
@@ -18,7 +20,7 @@ use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,10 +49,12 @@ pub struct App {
     layout_bin_cache: Mutex<HashMap<String, LayoutCacheEntry>>,
     web_dir: PathBuf,
     started: Instant,
+    token: String,
 }
 
 impl App {
     pub fn new(mgr: Arc<Manager>) -> Arc<Self> {
+        let token = auth::ensure_token(&mgr.data_dir);
         Arc::new(App {
             mgr,
             cache: Mutex::new(HashMap::new()),
@@ -59,10 +63,11 @@ impl App {
             layout_bin_cache: Mutex::new(HashMap::new()),
             web_dir: web_dir(),
             started: Instant::now(),
+            token,
         })
     }
 
-    fn handle(self: &Arc<Self>, mut req: Request, stop: &AtomicBool) {
+    fn handle(self: &Arc<Self>, mut req: Request, stop: &Arc<AtomicBool>) {
         let method = req.method().clone();
         let raw_url = req.url().to_string();
         let (raw_path, raw_query) = match raw_url.split_once('?') {
@@ -74,11 +79,15 @@ impl App {
             .to_string();
         let query = parse_query(raw_query);
 
+        if let Err((code, message)) = auth::check_host(&req) {
+            let _ = respond_json(req, code, json!({ "error": message }));
+            return;
+        }
+
         if method == Method::Options {
-            let resp = Response::from_data(Vec::new())
-                .with_status_code(204)
-                .with_header(cors_origin());
-            let _ = req.respond(with_cors(resp));
+            // No CORS headers on purpose: cross-origin browser calls must fail.
+            let resp = Response::from_data(Vec::new()).with_status_code(204);
+            let _ = req.respond(resp);
             return;
         }
 
@@ -89,6 +98,30 @@ impl App {
                 let _ = respond_json(req, 405, json!({ "error": "method not allowed" }));
             }
             return;
+        }
+
+        if let Err((code, message)) = auth::check(&req, &self.token) {
+            let _ = respond_json(req, code, json!({ "error": message }));
+            return;
+        }
+
+        if method == Method::Post {
+            let length = header_value(&req, "Content-Length")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let has_te = header_value(&req, "Transfer-Encoding").is_some();
+            let ctype = header_value(&req, "Content-Type")
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if (length > 0 || has_te) && !ctype.starts_with("application/json") {
+                let _ = respond_json(
+                    req,
+                    415,
+                    json!({ "error": "Content-Type must be application/json" }),
+                );
+                return;
+            }
         }
 
         let graph_key = match graph_key(&req, &query, &self.mgr.default_key) {
@@ -136,6 +169,20 @@ impl App {
             Value::Null
         };
 
+        if method == Method::Get && path == "/api/events/wait" {
+            let since = query
+                .get("since")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let timeout_ms = query
+                .get("timeout")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(20_000)
+                .clamp(1_000, 60_000);
+            self.respond_event_wait(req, since, timeout_ms, stop.clone());
+            return;
+        }
+
         let out: Result<(u16, Value), ApiError> = self.route(&method, &path, &query, &body, &graph_key);
         match out {
             Ok((code, v)) => {
@@ -145,7 +192,6 @@ impl App {
                 let _ = respond_json(req, e.code, json!({ "error": e.message }));
             }
         }
-        let _ = stop;
     }
 
     fn route(
@@ -270,6 +316,12 @@ impl App {
         }
 
         if *method == Method::Post && path == "/api/exec" {
+            if std::env::var("MEMHUB_ALLOW_EXEC").ok().as_deref() != Some("1") {
+                return Err(ApiError::new(
+                    403,
+                    "command execution over HTTP is disabled (set MEMHUB_ALLOW_EXEC=1 to opt in)",
+                ));
+            }
             let command = require_str(body, "command")?.to_string();
             let cwd = body
                 .get("cwd")
@@ -305,23 +357,39 @@ impl App {
             let res = exec::exec_command(
                 &self.mgr.data_dir,
                 &ExecRequest {
-                    command,
+                    command: command.clone(),
                     cwd,
                     shell,
                     max_tokens,
-                    session,
-                    agent,
-                    graph: Some(target),
+                    session: session.clone(),
+                    agent: agent.clone(),
+                    graph: Some(target.clone()),
                     save_raw,
                 },
             )
             .map_err(|e| ApiError::new(500, e))?;
+            let _ = events::emit(
+                &self.mgr.data_dir,
+                ActivityEvent {
+                    agent: agent.unwrap_or_else(|| "http".to_string()),
+                    session: session.unwrap_or_else(|| "http".to_string()),
+                    graph: target,
+                    tool: "http.exec".to_string(),
+                    summary: command,
+                    output: res.output.clone(),
+                    tokens_saved: res.stats.saved_tokens,
+                    duration_ms: res.duration_ms,
+                    ok: res.exit_code == 0,
+                    ..Default::default()
+                },
+            );
             return Ok((200, serde_json::to_value(res).unwrap_or_else(|_| json!({}))));
         }
 
         if *method == Method::Post && path == "/api/compact" {
             let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let command = body.get("command").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let cmd_label = command.clone().unwrap_or_else(|| "stdin".to_string());
             let exit_code = body
                 .get("exitCode")
                 .or_else(|| body.get("exit_code"))
@@ -355,6 +423,20 @@ impl App {
             } else {
                 graph_key.to_string()
             };
+            let _ = events::emit(
+                &self.mgr.data_dir,
+                ActivityEvent {
+                    agent: agent.clone().unwrap_or_else(|| "http".to_string()),
+                    session: session.unwrap_or("http").to_string(),
+                    graph: target.clone(),
+                    tool: "http.compact".to_string(),
+                    summary: cmd_label,
+                    output: res.output.clone(),
+                    tokens_saved: res.stats.saved_tokens,
+                    ok: exit_code.unwrap_or(0) == 0,
+                    ..Default::default()
+                },
+            );
             let _ = tokens::record_global(
                 &self.mgr.data_dir,
                 "terminal",
@@ -545,6 +627,31 @@ impl App {
                     used,
                     saved,
                 );
+                let mut ev_nodes: Vec<String> = Vec::new();
+                if let Some(arr) = ctx["rankedHits"].as_array() {
+                    for h in arr.iter().take(12) {
+                        if let Some(id) = h.get("id").and_then(|x| x.as_str()) {
+                            ev_nodes.push(id.to_string());
+                        }
+                    }
+                }
+                let ev_edges: Vec<[String; 2]> =
+                    ev_nodes.windows(2).map(|w| [w[0].clone(), w[1].clone()]).collect();
+                let _ = events::emit(
+                    &self.mgr.data_dir,
+                    ActivityEvent {
+                        agent: agent.clone().unwrap_or_else(|| "http".to_string()),
+                        session: session.unwrap_or("http").to_string(),
+                        graph: target,
+                        tool: "memhub_recall".to_string(),
+                        summary: q.to_string(),
+                        nodes: ev_nodes,
+                        edges: ev_edges,
+                        tokens_saved: saved,
+                        ok: true,
+                        ..Default::default()
+                    },
+                );
                 return Ok((
                     200,
                     json!({
@@ -571,6 +678,52 @@ impl App {
         // ---- backup ----
         if *method == Method::Post && path == "/api/backup" {
             return Ok((200, manager::backup(&self.mgr, graph_key)?));
+        }
+
+        // ---- real-time agent activity events ----
+        if *method == Method::Get && path == "/api/events" {
+            let since = query
+                .get("since")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(60);
+            let (seq, evs) = events::read_since(&self.mgr.data_dir, since, limit);
+            return Ok((200, json!({ "seq": seq, "events": evs })));
+        }
+        if *method == Method::Post && path == "/api/events" {
+            let ev = ActivityEvent {
+                agent: body.get("agent").and_then(|v| v.as_str()).unwrap_or("external").to_string(),
+                session: body.get("session").and_then(|v| v.as_str()).unwrap_or("default").to_string(),
+                graph: body.get("graph").and_then(|v| v.as_str()).unwrap_or(graph_key).to_string(),
+                tool: body.get("tool").and_then(|v| v.as_str()).unwrap_or("event").to_string(),
+                summary: body.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                nodes: body
+                    .get("nodes")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default(),
+                edges: body
+                    .get("edges")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|pair| {
+                                let arr = pair.as_array()?;
+                                Some([arr.first()?.as_str()?.to_string(), arr.get(1)?.as_str()?.to_string()])
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                tokens_saved: body.get("tokensSaved").map(parse_u64_lenient).unwrap_or(0),
+                duration_ms: body.get("durationMs").map(parse_u64_lenient).unwrap_or(0),
+                ok: body.get("ok").and_then(|v| v.as_bool()).unwrap_or(true),
+                ..Default::default()
+            };
+            let seq = events::emit(&self.mgr.data_dir, ev);
+            return Ok((200, json!({ "ok": true, "seq": seq })));
         }
 
         // ---- log ----
@@ -1090,15 +1243,16 @@ impl App {
             .with_header(
                 Header::from_bytes(&b"Content-Type"[..], out.content_type.as_bytes()).unwrap(),
             )
+            .with_header(Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]).unwrap())
+            .with_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap())
             .with_header(
                 Header::from_bytes(
                     &b"Content-Disposition"[..],
                     format!("attachment; filename=\"memhub-graph.{}\"", ext).as_bytes(),
                 )
                 .unwrap(),
-            )
-            .with_header(cors_origin());
-        req.respond(with_cors(resp))
+            );
+        req.respond(resp)
     }
 
     fn cache_and_respond_layout(
@@ -1167,15 +1321,24 @@ impl App {
             return respond_json(req, 400, json!({ "error": "bad path" }));
         }
         let file = self.web_dir.join(rel);
-        let data = match std::fs::read(&file) {
+        let raw = match std::fs::read(&file) {
             Ok(d) => d,
             Err(_) => return respond_json(req, 404, json!({ "error": "not found" })),
         };
         let mime = mime_for(rel);
+        // Token goes into same-origin HTML only (see auth.rs).
+        let data = if mime.starts_with("text/html") {
+            auth::inject_token(&String::from_utf8_lossy(&raw), &self.token).into_bytes()
+        } else {
+            raw
+        };
         let resp = Response::from_data(data)
             .with_header(Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()).unwrap())
-            .with_header(cors_origin());
-        let _ = req.respond(with_cors(resp));
+            .with_header(Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]).unwrap())
+            .with_header(Header::from_bytes(&b"X-Frame-Options"[..], &b"DENY"[..]).unwrap())
+            .with_header(Header::from_bytes(&b"Referrer-Policy"[..], &b"no-referrer"[..]).unwrap())
+            .with_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap());
+        let _ = req.respond(resp);
         Ok(())
     }
 
@@ -1655,13 +1818,11 @@ fn encode_layout_bin(g: &GraphStore, ready: bool) -> Vec<u8> {
     out
 }
 
-fn cors_origin() -> Header {
-    Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap()
-}
-
-fn with_cors(resp: Response<Cursor<Vec<u8>>>) -> Response<Cursor<Vec<u8>>> {
-    resp.with_header(Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET,POST,DELETE,OPTIONS"[..]).unwrap())
-        .with_header(Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type, X-MemHub-Graph"[..]).unwrap())
+fn header_value<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.as_str())
 }
 
 fn respond_json(req: Request, code: u16, value: Value) -> std::io::Result<()> {
@@ -1672,8 +1833,9 @@ fn respond_json(req: Request, code: u16, value: Value) -> std::io::Result<()> {
             Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..])
                 .unwrap(),
         )
-        .with_header(cors_origin());
-    req.respond(with_cors(resp))
+        .with_header(Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]).unwrap())
+        .with_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).unwrap());
+    req.respond(resp)
 }
 
 fn respond_bytes(req: Request, code: u16, body: &[u8], gzip: bool) -> std::io::Result<()> {
@@ -1691,13 +1853,13 @@ fn respond_bytes_ct(
         .with_status_code(code)
         .with_header(Header::from_bytes(&b"Content-Type"[..], content_type).unwrap())
         .with_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap())
-        .with_header(cors_origin());
+        .with_header(Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]).unwrap());
     if gzip {
         resp = resp.with_header(
             Header::from_bytes(&b"Content-Encoding"[..], &b"gzip"[..]).unwrap(),
         );
     }
-    req.respond(with_cors(resp))
+    req.respond(resp)
 }
 
 fn mime_for(path: &str) -> String {
@@ -1735,6 +1897,31 @@ fn web_dir() -> PathBuf {
         }
     }
     PathBuf::from("web")
+}
+
+impl App {
+    /// Park one request until new activity lands (or the timeout passes) and
+    /// answer with the same JSON shape as `GET /api/events`. Runs on its own
+    /// thread so the 8-worker pool stays free while tabs wait.
+    fn respond_event_wait(
+        self: &Arc<Self>,
+        req: Request,
+        since: u64,
+        timeout_ms: u64,
+        stop: Arc<AtomicBool>,
+    ) {
+        let dir = self.mgr.data_dir.clone();
+        std::thread::spawn(move || {
+            let (seq, evs) = events::wait_since(
+                &dir,
+                since,
+                60,
+                Duration::from_millis(timeout_ms),
+                &stop,
+            );
+            let _ = respond_json(req, 200, json!({ "seq": seq, "events": evs }));
+        });
+    }
 }
 
 /// Start the HTTP server. Blocks until shutdown.
@@ -1806,3 +1993,102 @@ pub fn start_background(mgr: Arc<Manager>) {
 }
 
 pub fn _unused(_: &Path, _: LayoutLink, _: &str, _: &str) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn test_app() -> (Arc<App>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "memhub-http-events-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = Manager::new(dir.clone(), false).unwrap();
+        (App::new(mgr), dir)
+    }
+
+    #[test]
+    fn events_api_post_and_read_since() {
+        let (app, dir) = test_app();
+        let body = json!({
+            "agent": "claude-code",
+            "session": "s1",
+            "tool": "memhub_path",
+            "summary": "a -> b",
+            "nodes": ["a", "b"],
+            "edges": [["a", "b"]],
+            "tokensSaved": 250,
+            "ok": false
+        });
+        let q = HashMap::new();
+        let (code, res) = app
+            .route(&Method::Post, "/api/events", &q, &body, "default")
+            .unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(res["seq"], 1);
+
+        let (code, res) = app
+            .route(&Method::Get, "/api/events", &q, &Value::Null, "default")
+            .unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(res["seq"], 1);
+        let evs = res["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0]["seq"], 1);
+        assert_eq!(evs[0]["agent"], "claude-code");
+        assert_eq!(evs[0]["session"], "s1");
+        assert_eq!(evs[0]["tool"], "memhub_path");
+        assert_eq!(evs[0]["ok"], false);
+        assert_eq!(evs[0]["tokensSaved"], 250);
+        assert_eq!(evs[0]["edges"][0][1], "b");
+        assert!(!evs[0]["ts"].as_str().unwrap().is_empty());
+
+        let mut q2 = HashMap::new();
+        q2.insert("since".to_string(), "1".to_string());
+        let (_, res) = app
+            .route(&Method::Get, "/api/events", &q2, &Value::Null, "default")
+            .unwrap();
+        assert_eq!(res["seq"], 1);
+        assert!(res["events"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn events_wait_helper_pushes_new_events() {
+        let (app, dir) = test_app();
+        let stop = Arc::new(AtomicBool::new(false));
+        let d2 = app.mgr.data_dir.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            events::emit(
+                &d2,
+                ActivityEvent {
+                    agent: "a".into(),
+                    tool: "memhub_recall".into(),
+                    summary: "q".into(),
+                    nodes: vec!["x".into()],
+                    ok: true,
+                    ..Default::default()
+                },
+            );
+        });
+        let t0 = Instant::now();
+        let (seq, evs) = events::wait_since(&dir, 0, 60, Duration::from_secs(3), &stop);
+        assert_eq!(seq, 1);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].tool, "memhub_recall");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        stop.store(true, Ordering::Relaxed);
+        let (seq, evs) = events::wait_since(&dir, 1, 60, Duration::from_secs(5), &stop);
+        assert_eq!(seq, 1);
+        assert!(evs.is_empty());
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

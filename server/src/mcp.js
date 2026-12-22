@@ -7,8 +7,10 @@ const store = require('./store');
 const graph = require('./graph');
 const analyze = require('./analyze');
 const exporter = require('./export');
+const auth = require('./auth');
 
 store.load();
+require('../../tools/update').background();
 
 const TOOLS = [
   {
@@ -229,14 +231,14 @@ const RECALL_NOTE_CAP = 4000;
 // instead of mutating store.json from this process — concurrent writers were
 // clobbering each other's savings records (last-writer-wins on the file).
 // Falls back to the direct store write when the server is unreachable.
-const HUB = process.env.MEMHUB_URL || 'http://127.0.0.1:4777';
+const HUB = process.env.MEMHUB_URL || `http://127.0.0.1:${process.env.MEMHUB_PORT || 4777}`;
 async function recordLedgerRemote(session, used, saved, agent) {
   try {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 500);
     const r = await fetch(`${HUB}/api/tokens/record`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: auth.headers({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ session, used, saved, agent }),
       signal: ctl.signal,
     });
@@ -298,8 +300,8 @@ async function recallOrder(args) {
   const k = Math.max(1, Math.min(20, Number(args.limit) || 5));
   const q = String(args.query == null ? '' : args.query);
   try {
-    const url = `http://127.0.0.1:${process.env.MEMHUB_PORT || 4777}/api/recall?q=${encodeURIComponent(q)}&limit=${k}`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(800) });
+    const url = `${HUB}/api/recall?q=${encodeURIComponent(q)}&limit=${k}`;
+    const res = await fetch(url, { headers: auth.headers(), signal: AbortSignal.timeout(800) });
     if (res.ok) {
       const body = await res.json();
       if (body && Array.isArray(body.results) && body.results.length) {
@@ -369,9 +371,9 @@ function callTool(params) {
   for (const key of def.inputSchema.required) {
     if (args[key] === undefined || args[key] === null) return Promise.reject(new Error(`missing required argument: ${key}`));
   }
-  return Promise.resolve(HANDLERS[def.name](args)).then((value) => ({
-    content: [{ type: 'text', text: JSON.stringify(value) }],
-  }));
+  return Promise.resolve()
+    .then(() => HANDLERS[def.name](args))
+    .then((value) => ({ content: [{ type: 'text', text: JSON.stringify(value) }] }));
 }
 
 async function handleRequest(body) {

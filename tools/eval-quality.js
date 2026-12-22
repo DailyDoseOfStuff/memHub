@@ -11,6 +11,7 @@
 //
 // Usage: node tools/eval-quality.js [--budget 1500,800,400] [--url http://...]
 
+const auth = require('../server/src/auth');
 const BASE = process.env.MEMHUB_URL || 'http://127.0.0.1:4777';
 const argv = process.argv.slice(2);
 const bIdx = argv.indexOf('--budget');
@@ -39,7 +40,7 @@ const est = (s) => Math.ceil(String(s || '').length / 4);
 
 async function recall(q, budget, limit = 5) {
   const t0 = performance.now();
-  const res = await fetch(`${BASE}/api/recall?q=${encodeURIComponent(q)}&limit=${limit}&budget=${budget}`);
+  const res = await fetch(`${BASE}/api/recall?q=${encodeURIComponent(q)}&limit=${limit}&budget=${budget}`, { headers: auth.headers() });
   const text = await res.text();
   const ms = Math.round(performance.now() - t0);
   return { d: JSON.parse(text), bytes: text.length, ms };
@@ -110,13 +111,13 @@ function payloadText(d) {
 
   // performance: graph + layout endpoints (UI load path)
   const t0 = performance.now();
-  const gres = await fetch(`${BASE}/api/graph`);
+  const gres = await fetch(`${BASE}/api/graph`, { headers: auth.headers() });
   const gtext = await gres.text();
   const graphMs = Math.round(performance.now() - t0);
   console.log(`\nperf: /api/graph ${Math.round(gtext.length / 1024)}KB in ${graphMs}ms`);
-  const lay = await (await fetch(`${BASE}/api/layout`)).json();
+  const lay = await (await fetch(`${BASE}/api/layout`, { headers: auth.headers() })).json();
   console.log(`perf: layout status=${lay.status} positions=${lay.positions ? Object.keys(lay.positions).length : 0}`);
-  const h = await (await fetch(`${BASE}/api/health`)).json();
+  const h = await (await fetch(`${BASE}/api/health`, { headers: auth.headers() })).json();
   console.log(`perf: health nodes=${h.counts.nodes} edges=${h.counts.edges}`);
 
   const s1500 = perBudget.find((s) => s.budget === BUDGETS[0]);

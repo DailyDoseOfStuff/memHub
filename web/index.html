@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>memHub</title>
   <link rel="stylesheet" href="/hub.css" />
+  <link rel="stylesheet" href="/feed.css" />
 </head>
 <body>
   <canvas id="gl"></canvas>
@@ -15,9 +16,10 @@
     <nav id="tabs"></nav>
     <div class="top-right">
       <div class="seg" role="group" aria-label="View">
-        <button id="mode-brain" class="on" title="Brain view (B)">Brain</button>
-        <button id="mode-galaxy" title="Galaxy view (G)">Galaxy</button>
+        <button id="mode-brain" title="Brain view (B)">Brain</button>
+        <button id="mode-galaxy" class="on" title="Galaxy view (G)">Galaxy</button>
       </div>
+      <a id="tok-pill" class="tok-pill" href="/classic.html" title="Global tokens saved (recall + terminal)">0 tok saved</a>
       <a class="classic" href="/classic.html" title="Editing tools, savings dashboard, backups">Classic</a>
       <span id="live" class="live off"><i></i><b>LIVE</b> <span id="clock">--:--:--</span></span>
     </div>
@@ -30,7 +32,7 @@
   </div>
 
   <aside id="hud">
-    <div class="hud-title"><span class="sq"></span><span id="net-name">MEMHUB NETWORK</span> <em>v2.1</em></div>
+    <div class="hud-title"><span class="sq"></span><span id="net-name">MEMHUB NETWORK</span> <em>v2.2</em></div>
     <section class="card">
       <h3>Recent edits <span id="today">0 today</span></h3>
       <ol id="recent"></ol>
@@ -58,6 +60,17 @@
     <ul id="detail-notes"></ul>
   </aside>
 
+  <aside id="activity" aria-label="Agent Activity Feed">
+    <div class="act-head">
+      <span class="act-title"><i id="act-dot"></i>AGENT FEED <em id="act-count">0</em></span>
+      <div class="act-btns">
+        <button id="act-test" title="Replay a real graph path pulse">Pulse</button>
+        <button id="act-toggle" title="Collapse/expand feed">&minus;</button>
+      </div>
+    </div>
+    <ol id="feed"><li class="feed-empty">Waiting for agent MCP / CLI activity…</li></ol>
+  </aside>
+
   <div id="empty" class="hidden">Empty graph. Connect an agent over MCP to start adding memory.</div>
 
   <footer id="bottom">
@@ -66,6 +79,7 @@
   </footer>
   <div id="perf"></div>
 
+  <script src="/feed.js"></script>
   <script src="/hub.js"></script>
 </body>
 </html>

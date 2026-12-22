@@ -138,6 +138,7 @@ fn mcp_initialize_lists_tools_and_calls_them() {
     let exe = env!("CARGO_BIN_EXE_memhubd");
     let mut child = Command::new(exe)
         .arg("mcp")
+        .env("MEMHUB_NO_UPDATE", "1")
         .env("MEMHUB_DATA", &dir)
         .env("MEMHUB_GRAPH", "default")
         .stdin(Stdio::piped())

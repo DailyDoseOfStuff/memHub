@@ -6,7 +6,7 @@
 #   .\install.ps1 -RepoPath <path>      # explicit memHub checkout
 #   .\install.ps1 -SkipCodex            # tools: -SkipCodex, -SkipCursor, -SkipOpenCode, -SkipClaude,
 #                                       #        -SkipGemini, -SkipAntigravity, -SkipClaudeDesktop,
-#                                       #        -SkipVSCode, -SkipCopilot
+#                                       #        -SkipVSCode, -SkipCopilot, -SkipFreebuff
 param(
   [string]$RepoPath = "",
   [switch]$SkipClaude,
@@ -17,7 +17,8 @@ param(
   [switch]$SkipAntigravity,
   [switch]$SkipClaudeDesktop,
   [switch]$SkipVSCode,
-  [switch]$SkipCopilot
+  [switch]$SkipCopilot,
+  [switch]$SkipFreebuff
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,6 +73,7 @@ if (-not $SkipClaude) {
     Write-Host "   fallback: plain MCP registration"
     try { $null = (& claude mcp add memHub -- node $Mcp 2>&1) } catch {}
   }
+  & node -e "require(process.argv[1]).enableClaudeAutoUpdate()" (Join-Path $RepoPath 'tools\update.js')
 }
 
 # ---------- OpenAI Codex CLI (~/.codex/config.toml) ----------
@@ -190,6 +192,20 @@ if (-not $SkipCopilot) {
   }
 }
 
+# ---------- Freebuff Desktop (~/.agents/mcp.json) ----------
+if (-not $SkipFreebuff) {
+  $f = "$env:USERPROFILE\.agents\mcp.json"
+  Write-Host "=> Freebuff Desktop: $f"
+  JsonReplace $f { param($json)
+    if (-not $json.mcpServers) { $json | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([PSCustomObject]@{}) }
+    if (-not $json.mcpServers.memhub) { $json.mcpServers | Add-Member -NotePropertyName memhub -NotePropertyValue ([PSCustomObject]@{}) }
+    $json.mcpServers.memhub | Add-Member -NotePropertyName command -NotePropertyValue $McpCmd -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName args -NotePropertyValue @($McpArgs) -Force
+    $json.mcpServers.memhub | Add-Member -NotePropertyName env -NotePropertyValue ([PSCustomObject]@{ MEMHUB_AGENT = 'freebuff'; MEMHUB_DATA = $DataDir }) -Force
+  }
+  Write-Host "   In Freebuff: enable memhub under Settings > Connectors (new connectors start disabled)."
+}
+
 Write-Host "`nDone. Every wired tool now shares the same memory graph."
 Write-Host "Universe UI:  cd '$RepoPath'; docker compose up -d   (or npm start)"
-Write-Host "Health check: http://127.0.0.1:4777/api/health"
+Write-Host "Web UI:       http://127.0.0.1:4777/   (API routes need the token in <data>\auth-token)"

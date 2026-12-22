@@ -368,6 +368,7 @@
       // Live arrival animations
       this._nodeAnims = new Map();
       this._edgeAnims = new Map();
+      this._pathPulses = [];
 
       // Interaction state
       this._hoverId = null;
@@ -454,6 +455,7 @@
       this._hoverDetail.clear();
       this._nodeAnims.clear();
       this._edgeAnims.clear();
+      this._pathPulses.length = 0;
     }
 
     setServerLayout(data) {
@@ -493,6 +495,41 @@
       if ((nCap || eCap) && this._active) {
         this._requestDraw();
       }
+    }
+
+    pulsePath(nodeIds, edges, color, dur) {
+      const nodes = [];
+      const seen = new Set();
+      const pick = (id) => {
+        if (seen.has(id)) return this._nodeById.get(id) || null;
+        const n = this._nodeById.get(id);
+        if (!n) return null;
+        seen.add(id);
+        nodes.push(n);
+        return n;
+      };
+      for (const id of nodeIds || []) pick(id);
+      if (!nodes.length) return;
+      const segs = [];
+      for (const pair of edges || []) {
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const a = pick(pair[0]), b = pick(pair[1]);
+        if (a && b && a !== b) segs.push([a.x, a.y, b.x, b.y]);
+      }
+      if (!segs.length && nodes.length > 1) {
+        for (let i = 1; i < nodes.length; i++) {
+          const a = nodes[i - 1], b = nodes[i];
+          segs.push([a.x, a.y, b.x, b.y]);
+        }
+      }
+      this._pathPulses.push({
+        start: nowMs(),
+        dur: Math.max(400, dur || 2400),
+        color: color || '#22d3ee',
+        segs,
+        nodes: nodes.slice(0, 12),
+      });
+      if (this._active) this._requestDraw();
     }
 
     setFilter(types, allowedIds) {
@@ -552,6 +589,7 @@
       this.allowedIds = null;
       this._nodeAnims.clear();
       this._edgeAnims.clear();
+      this._pathPulses.length = 0;
       this._hideTooltip();
       if (this._active) this._requestDraw();
     }
@@ -1106,6 +1144,11 @@
         else keepGoing = true;
       }
 
+      for (let i = this._pathPulses.length - 1; i >= 0; i--) {
+        if (t - this._pathPulses[i].start >= this._pathPulses[i].dur) this._pathPulses.splice(i, 1);
+        else keepGoing = true;
+      }
+
       this._draw(t);
       this._dirty = false;
       if (keepGoing) {
@@ -1398,6 +1441,36 @@
           ctx.fillStyle = (n.id === this.selectedId || n.id === this._hoverId) ? '#ffffff' : 'rgba(226, 232, 240, 0.85)';
           ctx.fillText(lbl, n.x + n._r + 4 * invK, n.y);
         }
+      }
+
+      if (this._pathPulses.length) {
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        for (const p of this._pathPulses) {
+          const prog = Math.min(1, (now - p.start) / p.dur);
+          const fade = Math.pow(1 - prog, 1.35);
+          const pulse = 0.75 + 0.25 * Math.sin(now * 0.012);
+          if (p.segs.length) {
+            ctx.strokeStyle = hexToRgba(p.color, fade * pulse);
+            ctx.lineWidth = Math.max(1.4, 2.6 * invK);
+            ctx.beginPath();
+            for (const s of p.segs) { ctx.moveTo(s[0], s[1]); ctx.lineTo(s[2], s[3]); }
+            ctx.stroke();
+          }
+          for (const n of p.nodes) {
+            if (!Number.isFinite(n.x)) continue;
+            ctx.strokeStyle = hexToRgba(p.color, fade * 0.9);
+            ctx.lineWidth = Math.max(1.2, 2.2 * (1 - prog) * invK);
+            ctx.beginPath();
+            ctx.arc(n.x, n.y, Math.max(4, n._r || 4) * (1.6 + prog * 5.2), 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.fillStyle = hexToRgba(p.color, fade * 0.5);
+            ctx.beginPath();
+            ctx.arc(n.x, n.y, Math.max(2, (n._r || 4) * 1.15), 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        ctx.restore();
       }
 
       ctx.restore();
