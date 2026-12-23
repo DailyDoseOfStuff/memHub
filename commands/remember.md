@@ -1,15 +1,11 @@
 ---
 description: Save a one-line memory into the shared memHub brain
 argument-hint: <what to remember> (optional: --parent node:id)
-allowed-tools: mcp__memhub__memhub_save_note
+allowed-tools: mcp__memhub__memhub_find_nodes, mcp__memhub__memhub_save_note, mcp__plugin_memhub_memhub__memhub_find_nodes, mcp__plugin_memhub_memhub__memhub_save_note
 ---
 
 Save the given text as a note in the shared memory so every agent across sessions and models can recall it.
 
-Run exactly:
+Text: $ARGUMENTS
 
-```
-mcp__memhub__memhub_save_note(text=\"$ARGUMENTS\", model=\"claude-code\", tags=[\"user\"])
-```
-
-If the text mentions an existing project, topic or file, try attaching it: first `memhub_find_nodes` on the most distinctive noun, then re-run the save with `parent` set to the best node id. Keep the note distilled (decision/fact/state), never a transcript.
+If the text mentions an existing project, topic or file, first call `memhub_find_nodes` on the most distinctive noun. Then call `memhub_save_note` once with `model: "claude-code"`, `tags: ["user"]`, and `parent` set to the best node id (or the `--parent` value if given). Keep the note distilled (decision/fact/state), never a transcript.

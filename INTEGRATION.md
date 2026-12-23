@@ -12,7 +12,7 @@ memHub gives any AI model one shared, persistent memory: a knowledge graph of pr
                                 | stdio: JSON-RPC 2.0, newline-delimited
                                 v
 +---------------------------------------------------------------+
-| server/src/mcp.js  --  MCP tools (memHub_save_note, ...)      |
+| server/src/mcp.js  --  MCP tools (memhub_save_note, ...)      |
 +-------------------------------+-------------------------------+
                                 | direct import, no HTTP
                                 v
@@ -35,15 +35,15 @@ memHub gives any AI model one shared, persistent memory: a knowledge graph of pr
 Tools exposed over MCP (each returns the same JSON as its REST counterpart):
 
 - `memhub_recall` `{ query, limit?, budget?, session? }` - one call at session start: top matched nodes, each with attached notes and neighbor labels. `budget` (tokens) caps the payload with an honest ledger; `session` groups the call in the savings bar
-- `memHub_save_note` `{ text, parent?, tags?, model?, session? }`
-- `memHub_find_nodes` `{ query, limit? }`
-- `memHub_get_node` `{ id }`
-- `memHub_create_node` `{ type, label, meta? }` - types: `project`, `file`, `function`, `variable`, `concept`, `person`, `decision`, `session`
-- `memHub_link_nodes` `{ source, target, type?, weight? }`
-- `memHub_neighborhood` `{ id, hops? }`
-- `memHub_stats` `{}`
-- `memHub_list_notes` `{ parent?, q?, tag? }`
-- `memHub_backup` `{}`
+- `memhub_save_note` `{ text, parent?, tags?, model?, session? }`
+- `memhub_find_nodes` `{ query, limit? }`
+- `memhub_get_node` `{ id }`
+- `memhub_create_node` `{ type, label, meta? }` - types: `project`, `folder`, `file`, `concept`, `person`, `decision`, `session`, `note`, `function`, `variable`
+- `memhub_link_nodes` `{ source, target, type?, weight? }`
+- `memhub_neighborhood` `{ id, hops? }`
+- `memhub_stats` `{}`
+- `memhub_list_notes` `{ parent?, q?, tag? }`
+- `memhub_backup` `{}`
 
 ## Shared memory principle
 
@@ -241,9 +241,9 @@ Then open `http://127.0.0.1:4777`. The UI reads and writes the same store that e
 ## Agent usage pattern (recommended)
 
 1. Session start - call `memhub_recall` with the project/task words: one response carries matched nodes, their notes, and neighbour labels.
-2. Discovered facts - save them with `memHub_save_note` (pass your model name as `model`; set `parent` to attach the note to a node), then `memHub_link_nodes` to connect the concepts involved.
+2. Discovered facts - save them with `memhub_save_note` (pass your model name as `model`; set `parent` to attach the note to a node), then `memhub_link_nodes` to connect the concepts involved.
 3. Decisions - save a note with tags `["decision"]` and link it to the project node.
-4. Before big changes - run `memHub_neighborhood` on the project node (2 hops) to check what is connected to what.
+4. Before big changes - run `memhub_neighborhood` on the project node (2 hops) to check what is connected to what.
 
 ## Notes
 
