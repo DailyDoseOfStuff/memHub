@@ -8,3 +8,16 @@ rust/target/
 rust/ui/target/
 .serena/
 .freebuff/
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+.claude/
+.agents/
+.cursor/
+.cursorrules
+.windsurfrules
+.clinerules
+.codex/
+.gemini/
+.github/copilot-instructions.md
