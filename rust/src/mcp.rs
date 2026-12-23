@@ -495,7 +495,7 @@ fn recall(mgr: &Arc<Manager>, args: &Value, key: &str) -> Result<Value, String> 
             let store = mgr.open(key).map_err(|e| e.message)?;
             let mut g = store.write().map_err(|_| "store lock".to_string())?;
             graph::recall_context(
-                &mut *g,
+                &mut g,
                 &hits,
                 Some(budget),
                 Some(session),

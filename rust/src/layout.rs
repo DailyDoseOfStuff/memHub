@@ -54,8 +54,8 @@ pub fn cosine(a: &[f64], b: &[f64]) -> f64 {
     let mut nb = 0.0f64;
     let n = a.len().min(b.len());
     for i in 0..n {
-        let x = a[i] as f64;
-        let y = b[i] as f64;
+        let x = a[i];
+        let y = b[i];
         dot += x * y;
         na += x * x;
         nb += y * y;
@@ -435,13 +435,12 @@ pub fn compute_layout(
 
         // Radial step clamping (never per-axis, which would squash into a cube),
         // gentle centering, and galaxy drift.
-        for i in 0..n {
+        for (i, &c) in member_core.iter().enumerate().take(n) {
             let p = i * 3;
             let (dx, dy, dz) = clamp_vec3(disp[p], disp[p + 1], disp[p + 2], max_step);
             pos[p] += dx - pos[p] * GRAV;
             pos[p + 1] += dy - pos[p + 1] * GRAV;
             pos[p + 2] += dz - pos[p + 2] * GRAV;
-            let c = member_core[i];
             if c >= 0 {
                 let cp = c as usize * 3;
                 pos[p] += (pos[cp] - pos[p]) * GALAXY_PULL;
@@ -584,6 +583,7 @@ fn rest_length(l: &Link) -> f64 {
 
 /// Cube root via the same fixed binary search as JS `icbrt`: only +, *, / and
 /// comparisons, so every bit matches (libm `cbrt` differs by an ulp).
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN must take the early return
 fn icbrt(x: f64) -> f64 {
     if !(x > 0.0) {
         return 0.0;
@@ -686,7 +686,7 @@ fn js_num(v: f64) -> String {
     }
     let raw = serde_json::to_string(&v).unwrap_or_else(|_| "0".to_string());
     // JS uses fixed notation for 1e-6 <= |v| < 1e21.
-    if abs >= 1e-6 && abs < 1e21 {
+    if (1e-6..1e21).contains(&abs) {
         if let Some(expanded) = expand_scientific(&raw) {
             return expanded;
         }

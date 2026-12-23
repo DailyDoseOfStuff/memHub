@@ -214,6 +214,7 @@ impl App {
                     "version": crate::VERSION,
                     "graph": g.key,
                     "counts": { "nodes": nodes, "edges": edges, "notes": notes, "sessions": g.data.sessions.len() },
+                    "saveError": g.save_error,
                 }),
             ));
         }
@@ -597,7 +598,7 @@ impl App {
                     let store = self.mgr.open(graph_key)?;
                     let mut g = store.write().map_err(|_| ApiError::new(500, "store lock"))?;
                     graph::recall_context(
-                        &mut *g,
+                        &mut g,
                         &hits,
                         Some(budget),
                         session,

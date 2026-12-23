@@ -1,7 +1,7 @@
 // Per-graph store with in-memory indexes and a fast binary snapshot.
 //
 // v1 wrote one 50MB JSON file and re-parsed it on every process start. v2
-// splits graphs into independent files and keeps a bincode snapshot beside
+// splits graphs into independent files and keeps a CBOR snapshot beside
 // the JSON so startup is a memory map away from instant.
 
 use crate::model::*;
@@ -49,6 +49,8 @@ pub struct GraphStore {
     pub layout_dirty: bool,
     pub layout_running: bool,
     pub layout_epoch: u64,
+    /// Last persist failure, if the most recent save did not reach disk.
+    pub save_error: Option<String>,
 }
 
 pub struct ApiError {
@@ -120,6 +122,7 @@ impl GraphStore {
             layout_dirty: true,
             layout_running: false,
             layout_epoch: 0,
+            save_error: None,
         };
         s.rebuild_indexes();
         s.layout_dirty = s.data.layout.hash.is_none() || s.data.layout.positions.is_empty();
@@ -238,8 +241,8 @@ impl GraphStore {
     }
 
     pub fn node_id_for(kind: &str, label: &str, meta: Option<&Value>) -> String {
-        if (kind == "function" || kind == "variable") && meta.is_some() {
-            if let Some(file) = meta.unwrap().get("file").and_then(|v| v.as_str()) {
+        if kind == "function" || kind == "variable" {
+            if let Some(file) = meta.and_then(|m| m.get("file")).and_then(|v| v.as_str()) {
                 if !file.trim().is_empty() {
                     let f = file.to_lowercase().replace('\\', "/");
                     return format!("{}:{}::{}", kind, f, slugify(label));
@@ -486,13 +489,11 @@ impl GraphStore {
                 if let Some(w) = weight {
                     e.weight = w;
                 }
-                if let Some(m) = meta {
-                    if let Value::Object(map) = m {
-                        if let Value::Object(cur) = &mut e.meta {
-                            cur.extend(map);
-                        } else {
-                            e.meta = Value::Object(map);
-                        }
+                if let Some(Value::Object(map)) = meta {
+                    if let Value::Object(cur) = &mut e.meta {
+                        cur.extend(map);
+                    } else {
+                        e.meta = Value::Object(map);
                     }
                 }
                 let updated = e.clone();
